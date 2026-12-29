@@ -1,7 +1,10 @@
 //! 把结果导出成 Excel 表格。
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{Local, TimeZone};
 use rust_xlsxwriter::{Format, FormatAlign, Workbook, Worksheet, XlsxError};
@@ -49,6 +52,7 @@ fn note(item: &Item) -> String {
         (FLAG_HARD_LINK, "硬链接，删了不省空间"),
         (FLAG_STREAM, "有附加数据流、扩展属性或未能核实，不自动勾选"),
         (FLAG_FORMAT, "副本的文件格式不一致，请先检查"),
+        (FLAG_ATTRIBUTES, "只读、隐藏或系统文件，不自动勾选"),
         (FLAG_RUNS, "可执行文件，不自动勾选"),
         (FLAG_MAYBE_SAME, "可能是同一个文件的两条路径"),
         (FLAG_NO_RECYCLE, "所在的盘没有回收站"),
@@ -293,6 +297,7 @@ fn write_groups(
                         details.setup = Some(setup_facts(current.setup.as_ref().unwrap(), kept.setup.as_ref().unwrap(), false));
                     } else if clips {
                         if let Some(c) = clips_by_key.get(&ids) {
+                            details.media_warning = clip_warning(current.media.as_ref().unwrap(), kept.media.as_ref().unwrap());
                             details.clip = Some(clip_comparison(&c.parts, a != c.a, current.media.as_ref().unwrap().seconds,
                                 kept.media.as_ref().unwrap().seconds));
                         } else { verified = false; }
@@ -393,6 +398,28 @@ fn write_groups(
     Ok(())
 }
 
+// 不能截断原表，其他硬链接可能仍是用户的原件。写好后只替换选中的目录项。
+fn save_workbook(book: &mut Workbook, path: &Path) -> Result<(), XlsxError> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = if path.is_absolute() { crate::winfs::verbatim(&path.to_string_lossy()) }
+        else { std::path::absolute(path)? };
+    let name = format!(".chachong-{}-{}-{}.tmp", std::process::id(), chrono::Utc::now().timestamp_millis(),
+        NEXT.fetch_add(1, Ordering::Relaxed));
+    let tmp = path.with_file_name(name);
+    let file = File::create_new(&tmp)?;
+    let result = (|| {
+        let mut writer = BufWriter::new(file);
+        book.save_to_writer(&mut writer)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
+    result
+}
+
 pub fn write(path: &Path, snap: &Snapshot, view: &View, ticks: &Ticks) -> Result<(), String> {
     let run = || -> Result<(), XlsxError> {
         let mut book = Workbook::new();
@@ -476,11 +503,12 @@ pub fn write(path: &Path, snap: &Snapshot, view: &View, ticks: &Ticks) -> Result
                 sheet.write_string(i as u32 + 1, 1, skip.reason.text())?;
             }
         }
-        book.save(path)
+        save_workbook(&mut book, path)
     };
     run().map_err(|e| match e {
-        XlsxError::IoError(io) if io.raw_os_error() == Some(32) => {
-            "这个表格正在 Excel 里打开，请先关掉它，或者换个文件名".to_string()
+        // Windows 替换被占用的目录项可能返回拒绝访问，也可能返回共享冲突。
+        XlsxError::IoError(io) if matches!(io.raw_os_error(), Some(5 | 32)) => {
+            "表格可能正在 Excel 里打开，或没有替换权限。请先关闭表格，或者换个位置和文件名。".to_string()
         }
         other => format!("导出失败：{other}"),
     })

@@ -40,6 +40,7 @@ export const FLAG = {
   runs: 128,
   stream: 256,
   format: 512,
+  attributes: 1024,
 } as const;
 
 export type Why =
@@ -211,6 +212,7 @@ export interface Status {
   stopping: boolean;
   progress: Progress | null;
   finished: Finished | null;
+  finished_id: number | null;
   result_id: number;
 }
 
@@ -220,7 +222,10 @@ export interface Plan {
   keys: number[];
   /** 相似项在本次方案中实际依赖的保留文件编号 */
   keepers: Record<number, number>;
-  /** 本方案将移走其内容在扫描结果中的全部副本 */
+  /** 按本次方案实际保留的文件重新核对 */
+  setup_checks: Record<number, NonNullable<Item["setup"]>>;
+  clip_warnings: Record<number, string>;
+  /** 未核实到主内容与所需附加数据均一致的备份 */
   last_copies: number[];
   blocked_count: number;
   summary: {
@@ -241,7 +246,7 @@ export const startScan = () => invoke<void>("start_scan");
 export const jobStatus = () => invoke<Status>("job_status");
 export const pauseJob = (paused: boolean) => invoke<void>("pause_job", { paused });
 export const stopJob = () => invoke<void>("stop_job");
-export const dismissFinished = () => invoke<void>("dismiss_finished");
+export const dismissFinished = (id: number) => invoke<void>("dismiss_finished", { id });
 export const getResult = () => invoke<Result | null>("get_result");
 export const saveTicks = (ticks: SavedTicks) => invoke<void>("save_ticks", { ticks });
 export const exportResult = (path: string, ticks: SavedTicks) => invoke<void>("export_result", { path, ticks });

@@ -21,7 +21,8 @@ fn results_survive_closing_the_program() {
     lab.write("丙/独有.jpg", &bytes(2, 9000));
     let snap = lab.scan(&["."]);
     let store = Store::new(PathBuf::from(lab.path("数据"))).unwrap();
-    assert!(store.snapshot(Mode::Find).is_none() && store.settings().roots.is_empty());
+    assert!(store.snapshot(Mode::Find).is_none() && store.settings().unwrap().roots.is_empty());
+    assert!(store.ticks(Mode::Find, snap.finished).unwrap().is_none());
 
     store.save_snapshot(&snap).unwrap();
     assert!(store.snapshot(Mode::Compare).is_none(), "两种结果各存各的");
@@ -31,9 +32,13 @@ fn results_survive_closing_the_program() {
 
     let kept = std::collections::HashMap::from([("images".to_string(), vec![3, 7])]);
     store.save_ticks(Mode::Find, &Ticks { finished: snap.finished, keys: vec![1, 5], kept: kept.clone(), ..Default::default() }).unwrap();
-    assert_eq!(store.ticks(Mode::Find, snap.finished).unwrap().keys, vec![1, 5]);
-    assert_eq!(store.ticks(Mode::Find, snap.finished).unwrap().kept, kept);
-    assert!(store.ticks(Mode::Find, snap.finished + 1).is_none(), "别的扫描留下的勾选不能用");
+    let hold = fs::OpenOptions::new().read(true).share_mode(0).open(store.dir.join("ticks-find.json")).unwrap();
+    assert!(store.ticks(Mode::Find, snap.finished).unwrap_err().contains("读取勾选失败"));
+    drop(hold);
+    let saved = store.ticks(Mode::Find, snap.finished).unwrap().unwrap();
+    assert_eq!(saved.keys, vec![1, 5]);
+    assert_eq!(saved.kept, kept);
+    assert!(store.ticks(Mode::Find, snap.finished + 1).unwrap().is_none(), "别的扫描留下的勾选不能用");
 
     let settings = Settings {
         mode: Mode::Compare,
@@ -43,13 +48,23 @@ fn results_survive_closing_the_program() {
         ..Default::default()
     };
     store.save_settings(&settings).unwrap();
-    let back = store.settings();
+    let hold = fs::OpenOptions::new().read(true).share_mode(0).open(store.dir.join("settings.json")).unwrap();
+    assert!(store.settings().unwrap_err().contains("读取设置失败"));
+    drop(hold);
+    let back = store.settings().unwrap();
     assert_eq!((back.mode, back.roots, back.compare, back.priority), (settings.mode, settings.roots, settings.compare, settings.priority));
 
-    // 文件坏了：不能崩，也不能悄悄盖掉
-    fs::write(store.dir.join("settings.json"), "{ 坏了").unwrap();
-    assert!(store.settings().roots.is_empty());
-    assert!(store.dir.join("settings.json.bad").exists());
+    // 文件坏了：原地保留，再次启动也不能误作首次使用。
+    for name in ["settings.json", "ticks-find.json"] {
+        fs::write(store.dir.join(name), "{ 坏了").unwrap();
+    }
+    for _ in 0..2 {
+        assert!(store.settings().is_err());
+        assert!(store.ticks(Mode::Find, snap.finished).is_err());
+    }
+    for name in ["settings.json", "ticks-find.json"] {
+        assert_eq!(fs::read_to_string(store.dir.join(name)).unwrap(), "{ 坏了");
+    }
 }
 
 #[test]

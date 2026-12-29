@@ -189,10 +189,10 @@ pub(crate) fn find(
         return Ok(Found { failed: true, ..Default::default() });
     }
     let most = if kind == Kind::Video { VIDEO_THREADS } else { usize::MAX };
-    // 多帧图片在普通图片里逐帧核对。AI 只看一张，不能拿首页证明整份相似。
+    // 多帧图片只用首页挑候选，结论由 check_pages 逐帧核对。
     let mut pixels = HashSet::new();
     let ids: Vec<usize> = (0..list.len())
-        .filter(|&i| seen[i].as_ref().is_some_and(|s| s.media.as_ref().is_some_and(|m| m.frames <= 1)
+        .filter(|&i| seen[i].as_ref().is_some_and(|s| s.media.as_ref().is_some_and(|m| !m.unverified_frames)
             && s.pixel_hash.is_none_or(|h| pixels.insert(h))))
         .collect();
     let hash = |i: usize| &seen[i].as_ref().unwrap().hash;
@@ -255,7 +255,8 @@ pub(crate) fn find(
             let mine = &sights[&i];
             let mut best: Vec<(f32, usize)> = ids
                 .iter()
-                .filter(|&&j| j != i && hash(i) != hash(j) && similar::same_length(media(i).seconds, media(j).seconds) && !skip.contains(&(i.min(j), i.max(j))))
+                .filter(|&&j| j != i && media(i).frames == media(j).frames && hash(i) != hash(j)
+                    && similar::same_length(media(i).seconds, media(j).seconds) && !skip.contains(&(i.min(j), i.max(j))))
                 .filter_map(|&j| {
                     // 只是翻转或转了方向的，用指纹就能认出来，不靠 AI
                     let turned = kind == Kind::Image && similar::turned(marks, &seen[j].as_ref().unwrap().marks);
@@ -297,6 +298,7 @@ pub(crate) fn find(
         if (s - t).abs() <= 0.2 { (key(a, s), key(b, t)) } else { (key(a, s.min(t)), key(b, s.min(t))) }
     };
     let mut rest = left.as_slice();
+    let unreadable = Mutex::new(Vec::new());
     while !rest.is_empty() {
         // 一批只读内存放得下的那么多
         let mut missing: BTreeSet<Key> = BTreeSet::new();
@@ -325,7 +327,17 @@ pub(crate) fn find(
             .map(|pair| {
                 ctl.checkpoint()?;
                 let (a, b) = keys(pair);
-                let fit = kept.get(&a).zip(kept.get(&b)).map(|(a, b)| check(kind, a, b, (media(pair.0), media(pair.1))));
+                let (x, y) = (media(pair.0), media(pair.1));
+                let fit = if x.frames > 1 {
+                    let paths = [list[pair.0].path.as_str(), list[pair.1].path.as_str()];
+                    crate::look::check_pages(paths, x.frames, [x.cover, y.cover], true, ctl, &unreadable)?
+                        .map(|(score, way)| (score >= LOWEST).then_some(Fit {
+                            score, first_inside: true,
+                            place: fit::Place { mirrored: way >= 4, turns: way % 4, x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+                        }))
+                } else {
+                    kept.get(&a).zip(kept.get(&b)).map(|(a, b)| check(kind, a, b, (x, y)))
+                };
                 prog.done.fetch_add(1, Relaxed);
                 Ok(fit.map(|f| (pair.0, pair.1, f)))
             })
@@ -344,6 +356,7 @@ pub(crate) fn find(
         }
     }
     cache.touch_sights(ids.iter().map(|&i| hash(i)));
+    found.limited |= !lock(&unreadable).is_empty();
     found.alike.sort_unstable_by_key(|p| (p.a, p.b));
     Ok(found)
 }

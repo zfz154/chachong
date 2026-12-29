@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom, Write};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -66,7 +66,7 @@ pub struct Plan {
     groups: Vec<Vec<u32>>,
     /// 相似项逐份绑定已直接比中的保留文件，执行时不能换成另一份。
     pub(crate) keepers: HashMap<u32, u32>,
-    /// 本次未触发“最后副本”警告，是因为方案中逐字节复核了这些同内容文件。
+    /// 每个目标各自对应的完整备份。同一主内容的不同文件可能带有不同附加数据。
     backups: HashMap<u32, u32>,
 }
 
@@ -80,9 +80,9 @@ impl Plan {
     }
 
     /// 只承认生成方案时已核实的保留件。执行时必须仍能核实它。
-    pub fn last_copies(&self, snap: &Snapshot) -> Vec<u32> {
+    pub fn last_copies(&self, _snap: &Snapshot) -> Vec<u32> {
         if self.keepers.is_empty() { return Vec::new(); }
-        self.files.iter().copied().filter(|&id| !self.backups.contains_key(&snap.files[id as usize].content)).collect()
+        self.files.iter().copied().filter(|id| !self.backups.contains_key(id)).collect()
     }
 }
 
@@ -113,9 +113,15 @@ fn root_of(snap: &Snapshot, file: u32) -> usize {
 }
 
 fn streams_match(v: &FileRec, k: &FileRec) -> bool {
+    // 名称是否指向同一个流由文件系统决定。这里仅预筛，随后用目标的流名实际打开并逐字节核对。
     v.ea != EaState::Unknown && (v.ea == EaState::Empty || v.ea == k.ea)
         && v.streams.as_ref().is_some_and(|names| names.is_empty()
-        || k.streams.as_ref().is_some_and(|other| names.iter().all(|n| other.contains(n))))
+        || k.streams.as_ref().is_some_and(|other| other.len() >= names.len()))
+}
+
+fn guarded(snap: &Snapshot, id: u32) -> bool {
+    let record = &snap.files[id as usize];
+    record.attributes != 0 || snap.dirs[record.dir as usize].protect.is_some()
 }
 
 fn exclusions(snap: &Snapshot) -> Vec<String> {
@@ -142,6 +148,7 @@ fn verify_backup(snap: &Snapshot, key: u32) -> bool {
     let Ok(mut file) = winfs::open_guard(&path) else { return false };
     let Ok(info) = handle_info(&file) else { return false };
     info.size == content.size && info.identity == f.identity
+        && f.ea != EaState::Unknown && winfs::extended_attributes(&file) == f.ea
         && winfs::final_path(&file).is_ok_and(|p| same_path(&p, &actual_path(snap, key, &path)))
         && hash_whole(&mut file, info.size, &Control::default(), &|_| ()).is_ok_and(|h| h == content.hash)
 }
@@ -272,14 +279,17 @@ fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, 
     summary.places = places.into_values().collect();
     let mut backups = HashMap::new();
     if !keepers.is_empty() {
-        let affected: HashMap<_, _> = files.iter().map(|&f| (snap.files[f as usize].content, f)).collect();
-        for (id, copy) in snap.files.iter().enumerate() {
-            let key = id as u32;
-            let Some(&victim) = affected.get(&copy.content) else { continue };
-            if !copy.gone && !files.contains(&key) && !backups.contains_key(&copy.content)
-                && !excluded(snap, key, &omitted) && can_vouch(snap, &volumes, victim, key)
-                && verify_backup(snap, key) {
-                backups.insert(copy.content, key);
+        let copies = by_content(snap);
+        let mut verified = HashMap::new();
+        for &victim in &files {
+            let content = snap.files[victim as usize].content as usize;
+            for &key in &copies[content] {
+                if files.contains(&key) || guarded(snap, key) || excluded(snap, key, &omitted) { continue; }
+                if can_vouch(snap, &volumes, victim, key)
+                    && *verified.entry(key).or_insert_with(|| verify_backup(snap, key)) {
+                    backups.insert(victim, key);
+                    break;
+                }
             }
         }
     }
@@ -437,14 +447,17 @@ impl Worker<'_> {
             && (record.ea == EaState::Unknown || winfs::extended_attributes(&file) != record.ea) {
             return Err(Stop::Skip("扩展属性已改变或无法核实，请重新扫描".into()));
         }
-        if self.plan.files.contains(&id) {
-            if info.links != record.links {
-                return Err(Stop::Skip("硬链接数量发生变化，请重新扫描".into()));
-            }
-            if self.snap.dirs[record.dir as usize].protect.is_none()
-                && crate::places::protect_parents(&actual, &self.shared).is_some() {
-                return Err(Stop::Skip("文件所在位置已变为程序、项目或软件数据目录，请重新扫描".into()));
-            }
+        let attrs = file.metadata().map_err(|e| skip(Reason::of(&e)))?.file_attributes();
+        if attrs & crate::scan::GUARDED_ATTRIBUTES != record.attributes {
+            return Err(Stop::Skip("只读、隐藏或系统属性已改变，请重新扫描".into()));
+        }
+        if self.plan.files.contains(&id) && info.links != record.links {
+            return Err(Stop::Skip("硬链接数量发生变化，请重新扫描".into()));
+        }
+        let before = self.snap.dirs[record.dir as usize].protect;
+        let now = crate::places::protect_parents(&actual, &self.shared);
+        if now.is_some() && now != before {
+            return Err(Stop::Skip("程序、项目或软件数据目录的保护类型已改变，请重新扫描".into()));
         }
         if info.size != expect.size {
             return Err(Stop::Skip(CHANGED.into()));
@@ -476,6 +489,14 @@ impl Worker<'_> {
                 .filter(|k| !self.plan.files.contains(k) && can_vouch(self.snap, &self.volumes, victim, *k))
                 .collect()
         };
+        // 扫描时有可留下的普通文件，就不能在其失效后悄悄改用缓存、程序数据或隐藏件。
+        if !self.plan.keepers.contains_key(&victim) {
+            let group = &self.plan.groups[self.plan.group_of[&victim] as usize];
+            if group.iter().any(|&k| !self.plan.files.contains(&k) && !guarded(self.snap, k)
+                && (self.snap.mode != Mode::Compare || root_of(self.snap, k) == 0)) {
+                options.retain(|&k| !guarded(self.snap, k));
+            }
+        }
         options.retain(|&k| !excluded(self.snap, k, &omitted));
         if let Some((keeper, held)) = self.verified.take() {
             if options.contains(&keeper) {
@@ -554,13 +575,13 @@ impl Worker<'_> {
         self.ctl.checkpoint()?;
         let _streams = check_streams(self.snap, victim, keeper, self.ctl)?;
         // 确认时曾依赖一个未选中的相同副本。若它已失效，不能继续按旧的风险提示删除。
-        let backup = self.plan.backups.get(&file.content).copied();
+        let backup = self.plan.backups.get(&victim).copied();
         let _backup = if let Some(id) = backup.filter(|&id| id != keeper) {
             let copy = self.snap.file_path(id);
             let changed = || Stop::Skip("确认后同内容备份已失效，可能只剩最后一份，请重新扫描并确认".into());
             let open = winfs::open_guard(&copy).map_err(|_| changed())?;
             match self.read_and_check(open, &copy, id, Some(&held.info)) {
-                Ok(h) => Some(h),
+                Ok(h) => Some((h, check_streams(self.snap, victim, id, self.ctl)?)),
                 Err(Stop::Cancelled) => return Err(Stop::Cancelled),
                 Err(_) => return Err(changed()),
             }
@@ -602,7 +623,9 @@ pub fn execute(snap: &Snapshot, plan: &Plan, ctl: &Control, prog: &Progress, log
     let mut required: HashSet<u32> = plan.keepers.values().copied().collect();
     required.extend(touched.iter().filter_map(|&g| plan.groups[g as usize].iter().copied().find(|f| !plan.files.contains(f))));
     let keepers: u64 = required.into_iter().map(cost).sum();
-    prog.start(Phase::Removing, plan.files.len() as u64, plan.files.iter().map(|&f| cost(f)).sum::<u64>() + keepers);
+    let backups: u64 = plan.backups.iter().filter(|(f, id)| plan.keepers.get(*f) != Some(*id))
+        .map(|(_, &id)| cost(id)).sum();
+    prog.start(Phase::Removing, plan.files.len() as u64, plan.files.iter().map(|&f| cost(f)).sum::<u64>() + keepers + backups);
 
     let mut worker = Worker {
         shared: crate::places::SharedPlaces::load(),
@@ -662,15 +685,23 @@ pub fn apply(snap: &mut Snapshot, outcome: &Outcome) {
     }
     // B 的最后一份消失后，A 的对应项也不再是跨目录匹配。
     if outcome.gone_files.is_empty() { return; }
-    for s in &mut snap.stats.sides {
+    for (index, s) in snap.stats.sides.iter_mut().enumerate() {
         s.matched = 0;
         s.streams = 0;
+        s.unchecked = snap.base_unchecked[index];
     }
     for group in by_content(snap) {
-        if group.len() < 2 { continue; }
+        if group.is_empty() { continue; }
         let first = &snap.files[group[0] as usize];
-        if !group.iter().any(|&id| snap.files[id as usize].phys != first.phys) { continue; }
-        if snap.mode == Mode::Compare && !group.iter().any(|&id| root_of(snap, id) != root_of(snap, group[0])) {
+        if snap.mode == Mode::Compare {
+            let side = root_of(snap, group[0]);
+            if !group.iter().any(|&id| root_of(snap, id) != side) {
+                if snap.incomplete_listing[1-side] || snap.unread_sizes[1-side].contains(&snap.file_size(first)) {
+                    snap.stats.sides[side].unchecked += group.len() as u64;
+                }
+                continue;
+            }
+        } else if !group.iter().any(|&id| snap.files[id as usize].phys != first.phys) {
             continue;
         }
         for id in group {

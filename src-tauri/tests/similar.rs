@@ -124,6 +124,33 @@ fn resized_local_marks_and_nonvisual_jpeg_data_are_not_preselected() {
 }
 
 #[test]
+fn low_contrast_strokes_survive_the_resized_image_check() {
+    let lab = Lab::new("resized-glyph");
+    let mut original = image::RgbImage::from_raw(1600, 1200, scene(8, 1600, 1200, 0.0)).unwrap();
+    for y in 400..468 {
+        for x in 600..798 { original.put_pixel(x, y, image::Rgb([128; 3])); }
+    }
+    for x in 626..650 {
+        for y in 430..434 { original.put_pixel(x, y, image::Rgb([90; 3])); }
+    }
+    original.save(lab.path("minus.png")).unwrap();
+    for x in 636..640 {
+        for y in 420..444 { original.put_pixel(x, y, image::Rgb([90; 3])); }
+    }
+    image::imageops::resize(&original, 2400, 1800, image::imageops::FilterType::Triangle)
+        .save(lab.path("plus.png")).unwrap();
+    let cache = memory();
+    for _ in 0..2 {
+        let snap = lab.try_scan(Mode::Find, &["."], &cache).unwrap();
+        assert!(snap.skips.is_empty());
+        assert_ne!(snap.pairs[0].differing_frames, 0);
+        let v = view(&snap);
+        assert!(ticked(&v.images).is_empty());
+        assert!(v.images[0].items[1].media_warning.as_deref().unwrap().contains("金额"));
+    }
+}
+
+#[test]
 fn all_single_frame_pixel_copies_survive_candidate_limits() {
     let lab = Lab::new("pixel-pool");
     let png = encode_picture(&GUID_ContainerFormatPng, 128, 128, &scene(8, 128, 128, 0.0)).unwrap();
@@ -403,6 +430,29 @@ fn recompressed_videos_are_found_and_deleted_safely() {
     let out = delete(&mut snap, &v.videos, &manual);
     assert_eq!((out.files, out.problems.len()), (2, 1), "{:?}", out.problems);
     assert!(lab.exists("原片/旅行.mp4") && lab.exists("压缩/旅行.mp4") && !lab.exists("压缩/旅行.mkv") && !lab.exists("剪过/少一秒.mp4"));
+}
+
+#[test]
+fn resized_video_checks_strokes_between_sample_points() {
+    let lab = Lab::new("resized-sign");
+    for (n, width) in [960, 640].into_iter().enumerate() {
+        let mut filter = String::from("drawbox=x=185:y=144:w=96:h=80:color=black:t=fill,drawbox=x=220:y=182:w=24:h=3:color=white:t=fill");
+        if n == 0 {
+            filter.push_str(",drawbox=x=230:y=172:w=3:h=23:color=white:t=fill:enable='eq(n,10)'");
+        }
+        filter.push_str(&format!(",scale={width}:-1"));
+        assert!(Command::new(video::tool().unwrap()).args([
+            "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=5:duration=4",
+            "-vf", &filter, "-threads", "1", "-c:v", "ffv1", &lab.path(&format!("{n}.mkv")),
+        ]).status().unwrap().success());
+    }
+    let snap = lab.scan(&["."]);
+    assert!(snap.skips.is_empty());
+    let v = view(&snap);
+    assert_eq!(v.videos.len(), 1);
+    assert!(ticked(&v.videos).is_empty());
+    assert_ne!(snap.pairs[0].differing_frames & (1 << 4), 0);
+    assert!(v.videos[0].items[1].media_warning.as_deref().unwrap().contains("金额"));
 }
 
 #[test]

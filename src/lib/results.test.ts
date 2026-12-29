@@ -39,6 +39,15 @@ test("界面路径匹配不折叠可以共存于 NTFS 的 Unicode 名称", () =>
   }
 });
 
+test("连续空格按路径原样搜索，隐藏的勾选不进入方案", () => {
+  const g = group([1, 2, 3].map((n) => item(n, n !== 1, "合同" + " ".repeat(n) + "单价.txt")));
+  for (const text of ["合同   单价.txt", "   ", "合同   单价.TXT"]) {
+    const visible = r.visibleGroups(result([g]), { ...r.NO_FILTER, text });
+    assert.deepEqual(visible.flatMap(r.targetKeys), [3]);
+    assert.deepEqual(r.tally(visible, new Set([2, 3])).keys, [3]);
+  }
+});
+
 test("一组里总有一份勾不上", () => {
   const g = group([item(2, false), item(4, true), item(6, true)]);
   const ticks = r.applyDefaults([g], new Set());
@@ -242,6 +251,29 @@ test("音乐和安装包：说得清差在哪、哪些删了可惜", () => {
   const setups = group([{ ...item(1, false), keep: true }, setup(2, "older"), setup(3, "newer"), setup(4, "older", true), setup(5, "unknown")]);
   assert.deepEqual([count("setups", setups, 2), count("setups", setups, 2, 3, 4, 5), count("setups", setups, 1, 2)], [0, 3, 2]);
   assert.ok(r.neverTicked("songs") && r.neverTicked("setups") && !r.neverTicked("images"));
+});
+
+test("安装包确认按实际保留件判断，缺少核对结果时不能声称留了新版", () => {
+  const setup = { name: "甲", version: "1.2", age: "older" as const, major: false, renamed: false };
+  const groups = [group([item(3, false), { ...item(2, false), keep: false, setup }, { ...item(1, false), keep: false }])];
+  const keys = new Set([2]);
+  for (const [keeper, age, risk] of [[3, "older", 0], [1, "newer", 1], [1, undefined, 1]] as const) {
+    const keepers = { 2: keeper };
+    const items = r.plannedItems(groups, keys, keepers, { setup_checks: age ? { 2: { ...setup, age } } : {}, clip_warnings: {} });
+    assert.equal(items[0].keeper?.key, keeper);
+    assert.equal(items[0].setup?.age, age ?? "unknown");
+    assert.equal(r.losing("setups", groups, keys, keepers, items), risk);
+  }
+  assert.equal(groups[0].items[1].setup?.age, "older");
+});
+
+test("视频片段时间覆盖完整也要显示实际保留件的轨道警告", () => {
+  const clip = { parts: [], missing: 0, sharper: false };
+  const groups = [group([item(1, false), { ...item(2, false), keep: false, clip }])];
+  const keys = new Set([2]), keepers = { 2: 1 };
+  const items = r.plannedItems(groups, keys, keepers, { setup_checks: {}, clip_warnings: { 2: "额外音轨和字幕" } });
+  assert.equal(items[0].media_warning, "额外音轨和字幕");
+  assert.equal(r.losing("clips", groups, keys, keepers, items), 1);
 });
 
 test("删视频片段前，说得清哪些内容会丢", () => {

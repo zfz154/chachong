@@ -13,7 +13,7 @@ import { ScanPanel } from "./components/ScanPanel.tsx";
 import { SettingsDialog } from "./components/SettingsDialog.tsx";
 import { Dialog, Icon, Toast, type Note } from "./components/ui.tsx";
 
-const IDLE: api.Status = { busy: null, paused: false, stopping: false, progress: null, finished: null, result_id: 0 };
+const IDLE: api.Status = { busy: null, paused: false, stopping: false, progress: null, finished: null, finished_id: null, result_id: 0 };
 
 type Open =
   | { kind: "settings" }
@@ -36,10 +36,11 @@ export default function App() {
   const [opened, setOpened] = useState<ReadonlySet<number>>(new Set());
   const [status, setStatus] = useState<api.Status>(IDLE);
   const [loading, setLoading] = useState(true);
+  const [readError, setReadError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [saving, setSaving] = useState(false);
   const [adding, setAdding] = useState(false);
-  const busy = loading || pending || saving || adding || status.busy !== null || status.finished !== null;
+  const busy = loading || readError !== null || pending || saving || adding || status.busy !== null || status.finished !== null;
   const [watching, setWatching] = useState(0);
   const [open, setOpen] = useState<Open | null>(null);
   const [note, setNote] = useState<Note | null>(null);
@@ -58,21 +59,27 @@ export default function App() {
   const writing = useRef(Promise.resolve());
   const retryWrite = useRef(false);
   const flush = useCallback(async () => {
-    if (unsaved.current === null && !retryWrite.current) return writing.current;
-    if (unsaved.current !== null) clearTimeout(unsaved.current);
-    unsaved.current = null;
-    retryWrite.current = false;
-    const { result, ticks } = now.current;
-    if (result) {
-      const saved = r.toSave(result.finished, ticks);
-      const write = writing.current.catch(() => {}).then(() => api.saveTicks(saved));
-      writing.current = write;
+    // 慢写期间可能又有操作，也可能新一轮定时保存已经入队。关窗口前等到最后一笔。
+    for (;;) {
+      if (unsaved.current !== null || retryWrite.current) {
+        if (unsaved.current !== null) clearTimeout(unsaved.current);
+        unsaved.current = null;
+        retryWrite.current = false;
+        const { result, ticks } = now.current;
+        if (result) {
+          const saved = r.toSave(result.finished, ticks);
+          writing.current = writing.current.catch(() => {}).then(() => api.saveTicks(saved));
+        }
+      }
+      const write = writing.current;
       try {
         await write;
       } catch (e) {
-        if (writing.current === write) retryWrite.current = true;
+        if (writing.current !== write) continue;
+        retryWrite.current = true;
         throw e;
       }
+      if (unsaved.current === null && writing.current === write) return;
     }
   }, []);
   const change = useCallback(
@@ -93,6 +100,12 @@ export default function App() {
     setLoading(true);
     setOpen((old) => old?.kind === "confirm" ? null : old);
     try {
+      if (!now.current.settings) {
+        const initial = await api.getSettings();
+        if (id !== loadingId.current) return;
+        now.current.settings = initial;
+        setSettings(initial);
+      }
       const next = await api.getResult();
       if (id !== loadingId.current) return;
       const before = now.current;
@@ -103,20 +116,21 @@ export default function App() {
       }
       now.current.result = next;
       setResult(next);
+      setReadError(null);
       change(chosen);
     } catch (e) {
       if (id !== loadingId.current) return;
+      now.current.result = null;
       setResult(null);
-      throw e;
+      setReadError(String(e));
     } finally {
       if (id === loadingId.current) setLoading(false);
     }
   }, [change]);
 
   useEffect(() => {
-    api.getSettings().then(setSettings).catch(fail);
-    load().catch(fail);
-  }, [load, fail]);
+    void load();
+  }, [load]);
 
   // ---------- 任务进度 ----------
 
@@ -129,6 +143,7 @@ export default function App() {
         if (!alive) return;
         setStatus(next);
         if (next.busy) timer = window.setTimeout(look, 200);
+        else if (!next.finished && watching > 0 && next.result_id !== now.current.result?.id) await load();
       } catch (e) {
         if (alive) fail(e);
       }
@@ -138,30 +153,30 @@ export default function App() {
       alive = false;
       clearTimeout(timer);
     };
-  }, [watching, fail]);
+  }, [watching, load, fail]);
 
   const finished = status.busy ? null : status.finished;
   useEffect(() => {
     if (!finished) return;
-    void api.dismissFinished();
-    setStatus((s) => ({ ...s, finished: null }));
+    if (status.finished_id !== null) void api.dismissFinished(status.finished_id).catch(fail);
+    setStatus((s) => ({ ...s, finished: null, finished_id: null }));
     switch (finished.kind) {
       case "scanned":
-        load().catch(fail);
+        void load();
         break;
       case "scan_stopped":
         say("已停下。下次扫描时会重新核对缓存。");
         break;
       case "removed":
-        load().catch(fail);
+        void load();
         setOpen({ kind: "removed", done: finished });
         break;
       case "scan_failed":
       case "remove_failed":
-        load().catch(fail);
+        void load();
         fail(finished.message);
     }
-  }, [finished, load, say, fail]);
+  }, [finished, status.finished_id, load, say, fail]);
 
   // ---------- 设置和文件夹 ----------
 
@@ -176,9 +191,10 @@ export default function App() {
         const switched = before?.mode !== next.mode;
         const scopeChanged = switched || !sameList(next.roots, before.roots) || !sameList(next.exclude, before.exclude)
           || (next.mode === "compare" && !sameList(next.compare, before.compare));
-        if (scopeChanged) await flush();
+        const refresh = scopeChanged || before?.level !== next.level || JSON.stringify(before?.priority) !== JSON.stringify(next.priority);
+        if (refresh) await flush();
         await api.saveSettings(next);
-        if (scopeChanged || before?.level !== next.level || JSON.stringify(before?.priority) !== JSON.stringify(next.priority)) await load();
+        if (refresh) await load();
       });
       settingsWrites.current = write;
       try {
@@ -404,11 +420,11 @@ export default function App() {
       const plan = await api.planRemove(tab, tally.keys, action, shown.id);
       if (now.current.result !== shown || now.current.ticks !== allTicks) return;
       const keys = new Set(plan.keys);
-      const items = r.plannedItems(groups, keys, plan.keepers);
+      const items = r.plannedItems(groups, keys, plan.keepers, plan);
       if (items.length !== plan.summary.files || items.some((i) => !ticks.has(i.key) || (tab !== "files" && !i.keeper))) {
         throw new Error("处理清单和当前勾选不一致，请重新确认");
       }
-      setOpen({ kind: "confirm", action, plan, tab, losing: r.losing(tab, groups, keys, plan.keepers), hidden, result: shown, items });
+      setOpen({ kind: "confirm", action, plan, tab, losing: r.losing(tab, groups, keys, plan.keepers, items), hidden, result: shown, items });
     } catch (e) {
       fail(e);
     } finally {
@@ -452,6 +468,14 @@ export default function App() {
 
   const showLog = () => void api.openLog().catch((e) => say(String(e)));
 
+  if (readError) return (
+    <div className="crash" role="alert">
+      <h1>{settings ? "未能恢复上次的勾选" : "未能读取设置"}</h1>
+      <p>{readError}</p>
+      <p>已保留原文件。请解除文件占用，或检查文件是否损坏后重试。</p>
+      <button className="primary" disabled={loading} onClick={() => void load()}>{loading ? "正在读取…" : "重新读取"}</button>
+    </div>
+  );
   if (!settings) return note ? <Toast note={note} onClose={() => setNote(null)} /> : null;
 
   const scanning = status.busy === "scan";

@@ -214,6 +214,10 @@ impl Doc {
             at = to;
         }
         push(at, end, before == Some(true));
+        // 连续制表符对应空列，显示分界，否则金额虽已标亮，却看不出换到了哪一列。
+        for piece in &mut side.pieces {
+            if piece.text.contains('\t') { piece.text = piece.text.replace('\t', " │ "); }
+        }
         side
     }
 }
@@ -253,7 +257,7 @@ pub fn compare(a: String, b: String) -> Difference {
             }
             out.places.push(Place {
                 chapter: chapter.to_string(),
-                before: if page == 0 { before.chars().skip(skip).collect() } else { String::new() },
+                before: if page == 0 { before.chars().skip(skip).collect::<String>().replace('\t', " │ ") } else { String::new() },
                 a: left.next().unwrap_or_default(),
                 b: right.next().unwrap_or_default(),
             });

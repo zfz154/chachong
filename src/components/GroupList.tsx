@@ -27,6 +27,7 @@ const REASONS: Record<Why, string> = {
 };
 
 const BADGES: { flag: number; text: string; hint: string }[] = [
+  { flag: FLAG.attributes, text: "只读、隐藏或系统", hint: "只读、隐藏或系统文件，不自动勾选" },
   { flag: FLAG.stream, text: "附加数据", hint: "含 NTFS 附加数据流、扩展属性或无法确认。删除前须核对附加数据" },
   { flag: FLAG.format, text: "格式不同", hint: "同一内容使用了不同的文件名或格式，请核对能正常打开的版本" },
   { flag: FLAG.maybeSame, text: "可能是同一个文件", hint: "两份在不同的网络盘上，名字也一样，可能只是同一个文件的两条路径，不能删" },
@@ -424,7 +425,7 @@ function ClipFacts({ clip }: { clip: NonNullable<Item["clip"]> }) {
   return (
     <>
       <b className={missing > 0 ? "some" : "none"} title={placeOf(parts)}>
-        {missing > 0 ? `约 ${duration(missing)}保留的那份没有` : "整段都在保留的那份里"}
+        {missing > 0 ? `约 ${duration(missing)}保留的那份没有` : "抽样画面覆盖整段"}
       </b>
       {sharper && <b className="some">比保留的更清楚</b>}
       <span title={placeOf(parts)}>{parts.length === 1 ? `在 ${placeOf(parts)} · ` : `分成 ${parts.length} 截 · `}</span>

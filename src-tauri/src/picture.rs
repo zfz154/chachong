@@ -26,6 +26,12 @@ pub struct Picture {
 }
 
 impl Picture {
+    fn oriented(mut self, turn: u16) -> Self {
+        if turn >= 5 { std::mem::swap(&mut self.full.0, &mut self.full.1); }
+        (self.pixels, self.width, self.height) = upright(self.pixels, self.width, self.height, turn);
+        self
+    }
+
     /// 前 16 个字节是四个数：宽、高、原宽、原高，后面是像素
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(16 + self.pixels.len());
@@ -51,11 +57,11 @@ pub fn load_frame(path: &str, edge: u32, frame: u32) -> Result<Picture, String> 
     let mut bytes = Vec::with_capacity(size as usize);
     file.read_to_end(&mut bytes).map_err(|e| Reason::of(&e).text().to_string())?;
     drop(file);
-    let png = png_info(&bytes);
+    let png = container_info(&bytes);
     if png.frames > 0 && !(png.cover && frame == 0) {
         let at = frame - u32::from(png.cover);
         return animation(std::io::Cursor::new(bytes)).and_then(|mut it| it.nth(at as usize)?.ok())
-            .map(|f| animation_picture(f, Size::Edge(edge.clamp(16, 4096))))
+            .map(|f| animation_picture(f, Size::Edge(edge.clamp(16, 4096))).oriented(png.turn))
             .ok_or_else(|| "无法读取 PNG 动画的这一帧".to_string());
     }
     let _com = ComThread::enter();
@@ -70,7 +76,7 @@ pub fn load_frame(path: &str, edge: u32, frame: u32) -> Result<Picture, String> 
                 for c in &mut p[..3] { *c = table[*c as usize]; }
             }
         }
-        picture
+        picture.oriented(png.turn)
     }).map_err(|e| {
         if cfg!(debug_assertions) {
             eprintln!("{path}：{e}");
@@ -80,7 +86,7 @@ pub fn load_frame(path: &str, edge: u32, frame: u32) -> Result<Picture, String> 
 }
 
 #[derive(Default)]
-struct PngInfo {
+struct ContainerInfo {
     frames: u32,
     frame_ms: Vec<u32>,
     loops: Option<u32>,
@@ -88,12 +94,49 @@ struct PngInfo {
     profile: Option<crate::model::Hash>,
     gamma: Option<u32>,
     annotation: Option<crate::model::Hash>,
+    resolution: Option<crate::model::Hash>,
+    unverified_frames: bool,
+    // 只用于 WIC 不摆正的 PNG 和 WebP。
+    turn: u16,
+}
+
+fn container_info(bytes: &[u8]) -> ContainerInfo {
+    let mut info = ContainerInfo::default();
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        let mut rest = &bytes[12..];
+        let mut annotation = blake3::Hasher::new();
+        while rest.len() >= 8 {
+            let n = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+            let Some(data) = rest[8..].get(..n) else { break };
+            match &rest[..4] {
+                b"EXIF" | b"XMP " => {
+                    annotation.update(&rest[..8 + n]);
+                    if &rest[..4] == b"EXIF" { info.turn = exif_turn(data); }
+                }
+                b"ICCP" => info.profile = Some(*blake3::hash(data).as_bytes()),
+                b"ANIM" if n >= 6 => info.loops = Some(u16::from_le_bytes([data[4], data[5]]) as u32),
+                b"ANMF" if n >= 16 => info.frame_ms.push(u32::from_le_bytes([data[12], data[13], data[14], 0])),
+                _ => {}
+            }
+            rest = rest.get(8 + n + (n & 1)..).unwrap_or_default();
+        }
+        if annotation.count() > 0 { info.annotation = Some(*annotation.finalize().as_bytes()); }
+    } else if bytes.get(4..8) == Some(b"ftyp") {
+        // AVIF 序列可同时声明 avif 和 avis。某些解码器只返回主图。
+        let end = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        if let Some(brands) = bytes.get(8..end) {
+            info.unverified_frames = brands.chunks_exact(4).enumerate().any(|(i, tag)| i != 1 && tag == b"avis");
+        }
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        png_info(&bytes[8..], &mut info);
+    } else {
+        tiff_info(bytes, &mut info);
+    }
+    info
 }
 
 /// IDAT 在第一个 fcTL 之前时是独立的封面，不包含在 acTL 的帧数中。
-fn png_info(bytes: &[u8]) -> PngInfo {
-    let mut info = PngInfo::default();
-    let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else { return info };
+fn png_info(mut rest: &[u8], info: &mut ContainerInfo) {
     let mut profile = blake3::Hasher::new();
     let mut annotation = blake3::Hasher::new();
     let mut managed = false;
@@ -127,7 +170,11 @@ fn png_info(bytes: &[u8]) -> PngInfo {
                 }
                 managed |= matches!(&rest[4..8], b"iCCP" | b"sRGB");
             }
-            b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" => { annotation.update(&rest[..len + 8]); }
+            b"pHYs" if len == 9 => info.resolution = Some(*blake3::hash(data).as_bytes()),
+            b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" => {
+                annotation.update(&rest[..len + 8]);
+                if &rest[4..8] == b"eXIf" { info.turn = exif_turn(data); }
+            }
             b"IEND" => break,
             _ => {}
         }
@@ -138,7 +185,6 @@ fn png_info(bytes: &[u8]) -> PngInfo {
     if profile.count() > 0 && !default_profile { info.profile = Some(*profile.finalize().as_bytes()); }
     if annotation.count() > 0 { info.annotation = Some(*annotation.finalize().as_bytes()); }
     if managed { info.gamma = None; }
-    info
 }
 
 /// 只解析 JPEG 第一个扫描段之前的标记，避免把压缩像素当元数据。
@@ -154,6 +200,11 @@ fn jpeg_info(bytes: &[u8], result: &mut ScanImage) {
         if len < 2 || len >= rest.len() { break; }
         let data = &rest[3..len+1];
         match rest[0] {
+            // WIC 未指定分辨率时也写英寸，两个密度都是 0，此时没有可用的打印尺寸。
+            0xe0 if data.starts_with(b"JFIF\0") && data.len() >= 12 && data[7] != 0 && data[8..12] != [0; 4] => {
+                result.resolution = Some(*blake3::hash(&data[7..12]).as_bytes());
+            }
+            0xe2 if data.starts_with(b"MPF\0") => result.unverified_frames = true,
             0xe2 if data.starts_with(b"ICC_PROFILE\0") => { profile.update(data); }
             0xe1 | 0xed | 0xfe => {
                 annotation.update(&rest[..=len]);
@@ -168,20 +219,48 @@ fn jpeg_info(bytes: &[u8], result: &mut ScanImage) {
     if annotation.count() > 0 { result.annotation = Some(*annotation.finalize().as_bytes()); }
 }
 
-/// TIFF 首个 IFD 的 ICC 标签。即使 WIC 不能转换，也要保留颜色差异提示。
-fn tiff_profile(bytes: &[u8]) -> Option<crate::model::Hash> {
+fn exif_turn(data: &[u8]) -> u16 {
+    tiff_info(data.strip_prefix(b"Exif\0\0").unwrap_or(data), &mut ContainerInfo::default()).unwrap_or(1)
+}
+
+/// TIFF 首个 IFD。短值就在表项里，长值按相对 TIFF 头的偏移取，不能比较偏移本身。
+fn tiff_info(bytes: &[u8], info: &mut ContainerInfo) -> Option<u16> {
     let little = match bytes.get(..4)? { b"II*\0" => true, b"MM\0*" => false, _ => return None };
     let word = |p: &[u8]| if little { u16::from_le_bytes([p[0],p[1]]) } else { u16::from_be_bytes([p[0],p[1]]) };
     let size = |p: &[u8]| if little { u32::from_le_bytes([p[0],p[1],p[2],p[3]]) } else { u32::from_be_bytes([p[0],p[1],p[2],p[3]]) };
     let ifd = bytes.get(size(bytes.get(4..8)?) as usize..)?;
     let count = word(ifd.get(..2)?) as usize;
+    let mut turn = None;
+    let mut notes = blake3::Hasher::new();
+    let mut density = blake3::Hasher::new();
     for entry in ifd[2..].chunks_exact(12).take(count) {
-        if word(entry) != 34675 { continue; }
-        let len = size(&entry[4..]) as usize;
-        let profile = bytes.get(size(&entry[8..]) as usize..)?.get(..len)?;
-        return Some(*blake3::hash(profile).as_bytes());
+        let tag = word(entry);
+        let kind = word(&entry[2..]);
+        let n = size(&entry[4..]) as usize;
+        if tag == 274 && kind == 3 && n == 1 {
+            turn = Some(word(&entry[8..])).filter(|v| (1..=8).contains(v));
+            continue;
+        }
+        let target = match tag {
+            // 标题、说明、作者、XMP、版权、IPTC、Photoshop、Windows 的标题和批注。
+            269 | 270 | 315 | 700 | 33432 | 33723 | 34377 | 40091..=40095 => &mut notes,
+            282 | 283 | 296 => &mut density,
+            34675 => {
+                if let Some(profile) = bytes.get(size(&entry[8..]) as usize..).and_then(|p| p.get(..n)) {
+                    info.profile = Some(*blake3::hash(profile).as_bytes());
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let len = n * match kind { 3 | 8 => 2, 4 | 9 | 11 => 4, 5 | 10 | 12 => 8, _ => 1 };
+        let data = if len <= 4 { Some(&entry[8..8 + len]) }
+            else { bytes.get(size(&entry[8..]) as usize..).and_then(|p| p.get(..len)) };
+        target.update(&entry[..8]).update(data.unwrap_or(&entry[8..]));
     }
-    None
+    if notes.count() > 0 { info.annotation = Some(*notes.finalize().as_bytes()); }
+    if density.count() > 0 { info.resolution = Some(*density.finalize().as_bytes()); }
+    turn
 }
 
 /// 跳过调色板和图像子块，仅在 GIF 应用扩展中读循环次数。
@@ -238,13 +317,15 @@ pub(crate) struct ScanImage {
     pub color_profile: Option<crate::model::Hash>,
     pub flat_graphic: bool,
     pub annotation: Option<crate::model::Hash>,
+    pub resolution: Option<crate::model::Hash>,
+    pub unverified_frames: bool,
     pub motion: bool,
 }
 
 /// 只有完整像素一致才允许共用候选。单独比较透明度，防止白底缩略图掩盖差异。
 pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
     let _com = ComThread::enter();
-    let png = png_info(bytes);
+    let png = container_info(bytes);
     if png.frames > 0 {
         let frames = png.frames.checked_add(u32::from(png.cover))?;
         if frames as usize != png.frame_ms.len() { return None; }
@@ -253,21 +334,24 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
         } else {
             let first = animation(std::io::Cursor::new(bytes.to_vec()))?.next()?.ok()?;
             animation_picture(first, Size::Square(side))
-        };
+        }.oriented(png.turn);
         return Some(ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha: None,
             frame_ms: png.frame_ms, loops: png.loops, cover: png.cover, color_profile: png.profile, flat_graphic: false,
-            annotation: png.annotation, motion: false });
+            annotation: png.annotation, resolution: png.resolution, unverified_frames: false, motion: false });
     }
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = SHCreateMemStream(Some(bytes))?;
         let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
         let (p, frames) = render(&factory, &decoder, Size::Square(side), 0).ok()?;
+        let p = p.oriented(png.turn);
         let frame_ms = if decoder.GetContainerFormat().ok()? == GUID_ContainerFormatGif && frames > 1 {
             (0..frames).map(|i| gif_delay(&decoder, i)).collect()
-        } else { Vec::new() };
+        } else { png.frame_ms };
+        let unverified_frames = png.unverified_frames || (!frame_ms.is_empty() && frame_ms.len() != frames as usize);
         let mut result = ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha: None,
-            frame_ms, loops: gif_loops(bytes), cover: false, color_profile: png.profile.or_else(|| tiff_profile(bytes)),
+            frame_ms, loops: png.loops.or_else(|| gif_loops(bytes)), cover: false, color_profile: png.profile,
+            unverified_frames, resolution: png.resolution,
             flat_graphic: false, annotation: png.annotation, motion: false };
         jpeg_info(bytes, &mut result);
         if frames == 1 {
@@ -281,7 +365,8 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
             let mut transparent = false;
             let mut tones = [0u32; 256];
             if let Some(profile) = result.color_profile { pixels.update(&profile); }
-            pixels.update(&w.to_le_bytes()).update(&h.to_le_bytes()).update(&orientation(&frame).to_le_bytes());
+            let turn = if png.turn > 1 { png.turn } else { orientation(&frame) };
+            pixels.update(&w.to_le_bytes()).update(&h.to_le_bytes()).update(&turn.to_le_bytes());
             // 分条读原尺寸，避免同时展开整张大图。
             let stride = w.checked_mul(8)?;
             let rows = (1_048_576 / stride).max(1).min(h);
@@ -313,6 +398,7 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
 pub fn square(bytes: &[u8], side: u32) -> Option<(Vec<u8>, (u32, u32), u32)> {
     let _com = ComThread::enter();
     let (picture, frames) = decode(bytes, Size::Square(side), 0).ok()?;
+    let picture = picture.oriented(container_info(bytes).turn);
     Some((white_back(&picture), picture.full, frames))
 }
 
@@ -355,40 +441,51 @@ fn decode(bytes: &[u8], size: Size, index: u32) -> windows::core::Result<(Pictur
 
 /// 多页文件逐页读，避免把整段动图或扫描件同时展开在内存里。
 pub(crate) enum Pages {
-    Wic { factory: IWICImagingFactory, decoder: IWICBitmapDecoder, _com: ComThread },
+    Wic { factory: IWICImagingFactory, decoder: IWICBitmapDecoder, turn: u16, _com: ComThread },
     Gif { factory: IWICImagingFactory, decoder: IWICBitmapDecoder, canvas: GifCanvas, _com: ComThread },
-    Apng(image::Frames<'static>),
+    Apng { frames: image::Frames<'static>, turn: u16, cover: Option<Picture> },
 }
 
 impl Pages {
-    pub fn open(path: &str, expected: u32, cover: bool) -> Option<Self> {
+    pub fn open(path: &str, expected: u32, cover: bool, side: u32) -> Option<Self> {
         use std::io::{BufRead, BufReader};
         let mut reader = BufReader::new(open_for_scan(path).ok()?);
-        if reader.fill_buf().ok()?.starts_with(b"\x89PNG\r\n\x1a\n") {
-            let mut frames = animation(reader)?;
-            if !cover { frames.next()?.ok()?; } // 封面参与候选时还没读动画第一帧
-            return Some(Self::Apng(frames));
-        }
         let _com = ComThread::enter();
+        let start = reader.fill_buf().ok()?;
+        let png = start.starts_with(b"\x89PNG\r\n\x1a\n");
+        let mut turn = 1;
+        if png || start.starts_with(b"RIFF") {
+            let mut bytes = Vec::new();
+            reader.take(LARGEST + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() as u64 > LARGEST { return None; }
+            turn = container_info(&bytes).turn;
+            if png {
+                let cover = if cover { Some(decode(&bytes, Size::Square(side), 0).ok()?.0) } else { None };
+                let frames = animation(std::io::Cursor::new(bytes))?;
+                return Some(Self::Apng { frames, turn, cover });
+            }
+        }
         unsafe {
             let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
             let filename = HSTRING::from(verbatim(path).as_os_str());
             let decoder = factory.CreateDecoderFromFilename(&filename, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
             if decoder.GetFrameCount().ok()? != expected { return None; }
             if decoder.GetContainerFormat().ok()? == GUID_ContainerFormatGif {
-                let mut canvas = GifCanvas::new(&factory, &decoder).ok()?;
-                canvas.draw(&factory, &decoder, 0, None).ok()?;
+                let canvas = GifCanvas::new(&factory, &decoder).ok()?;
                 return Some(Self::Gif { factory, decoder, canvas, _com });
             }
-            Some(Self::Wic { factory, decoder, _com })
+            Some(Self::Wic { factory, decoder, turn, _com })
         }
     }
 
     pub fn square(&mut self, index: u32, side: u32) -> Option<(Vec<u8>, (u32, u32))> {
         let image = match self {
-            Self::Wic { factory, decoder, .. } => render(factory, decoder, Size::Square(side), index).ok()?.0,
+            Self::Wic { factory, decoder, turn, .. } => render(factory, decoder, Size::Square(side), index).ok()?.0.oriented(*turn),
             Self::Gif { factory, decoder, canvas, .. } => canvas.draw(factory, decoder, index, Some(Size::Square(side))).ok()??,
-            Self::Apng(frames) => animation_picture(frames.next()?.ok()?, Size::Square(side)),
+            Self::Apng { frames, turn, cover } => match cover.take() {
+                Some(p) => p,
+                None => animation_picture(frames.next()?.ok()?, Size::Square(side)),
+            }.oriented(*turn),
         };
         Some((white_back(&image), image.full))
     }

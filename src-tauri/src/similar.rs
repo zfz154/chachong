@@ -199,6 +199,34 @@ pub(crate) fn local_change(a: &Detail, b: &Detail) -> bool {
     false
 }
 
+/// 已通过缩略图比对的异尺寸版本，按较小一份的原尺寸补查笔画。
+/// 缩放、重编码可能移动边缘。只统计超出对方附近明暗范围、又集中在一小块的变化。
+pub(crate) fn resized_change(a: &[u8], b: &[u8], width: usize, height: usize, required: u8) -> bool {
+    let mut blocks = vec![0u8; width.div_ceil(16) * height.div_ceil(16)];
+    for (i, (&p, &q)) in a.iter().zip(b).enumerate() {
+        if p.abs_diff(q) < 24 { continue; }
+        let (x, y) = (i % width, i / width);
+        let excess = |v: u8, other: &[u8]| {
+            let (mut lo, mut hi) = (255, 0);
+            for row in y.saturating_sub(3)..=(y + 3).min(height - 1) {
+                let at = row * width;
+                for &c in &other[at + x.saturating_sub(3)..at + (x + 4).min(width)] {
+                    lo = lo.min(c);
+                    hi = hi.max(c);
+                }
+                if v.abs_diff(v.clamp(lo, hi)) < 24 { return false; }
+            }
+            true
+        };
+        if excess(p, b) || excess(q, a) {
+            let n = &mut blocks[y / 16 * width.div_ceil(16) + x / 16];
+            *n += 1;
+            if *n >= required { return true; }
+        }
+    }
+    false
+}
+
 /// 两幅画面有多像，0 到 100
 pub fn compare(a: &Detail, b: &Detail) -> f32 {
     let average = |d: &Detail| d.gray.iter().sum::<f32>() / d.gray.len() as f32;

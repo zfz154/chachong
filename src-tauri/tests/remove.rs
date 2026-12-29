@@ -12,6 +12,109 @@ use chachong_lib::view;
 use chachong_lib::winfs::{self, verbatim, DriveKind};
 use common::*;
 
+#[test]
+fn stale_archive_cannot_silently_fall_back_to_app_data() {
+    let lab = Lab::new("stale-archive");
+    for file in [".data/cache.bin", "working/data.bin", "archive/original.bin"] {
+        lab.write(file, b"original");
+    }
+    lab.age("archive/original.bin", 10);
+    let s = lab.scan(&["."]);
+    let v = view(&s);
+    let selected: Vec<_> = v.groups[0].items.iter().filter(|x| x.tick).map(|x| x.key).collect();
+    assert_eq!(selected, [key(&lab, &s, "working/data.bin")]);
+    for action in [Action::Recycle, Action::Delete] {
+        let p = remove::plan(&s, &selected, action);
+        lab.write("archive/original.bin", b"modified");
+        let out = remove::execute(&s, &p, &Control::default(), &Progress::default(), &mut Log::open(Path::new(&lab.path("log.csv"))));
+        assert_eq!(out.files, 0);
+        assert_eq!(fs::read(lab.path("working/data.bin")).unwrap(), b"original");
+        lab.write("archive/original.bin", b"original");
+    }
+}
+
+#[test]
+fn changed_guard_type_and_new_read_only_attribute_invalidate_confirmation() {
+    for project in [false, true] {
+        let lab = Lab::new("protection-change");
+        lab.write("a/archive.bin", b"data");
+        let target = lab.write("b/current.bin", b"data");
+        if project {
+            lab.write("b/app.exe", b"fixture");
+            lab.write("b/settings.xml", b"configuration");
+        }
+        let s = lab.compare("a", "b");
+        let selected = key(&lab, &s, "b/current.bin");
+        let p = remove::plan(&s, &[selected], Action::Delete);
+        assert_eq!(p.keys(), [selected]);
+        if project {
+            lab.write("b/Cargo.toml", b"[workspace]");
+        } else {
+            let mut permissions = fs::metadata(&target).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&target, permissions).unwrap();
+        }
+        let out = remove::execute(&s, &p, &Control::default(), &Progress::default(), &mut Log::open(Path::new(&lab.path("log.csv"))));
+        assert_eq!(out.files, 0);
+        assert!(out.problems[0].reason.contains("重新扫描"));
+        assert!(lab.exists("b/current.bin"));
+        assert!(view(&lab.compare("a", "b")).groups[0].items.iter().all(|x| !x.tick));
+    }
+}
+
+#[test]
+fn attached_data_uses_actual_stream_access_and_bytes() {
+    for (n, data) in [("Annotation", "memo"), ("Annotation", "diff"), ("Foreign", "memo")] {
+        let lab = Lab::new("stream-case");
+        for name in ["a/one.bin", "b/two.bin"] { lab.write(name, b"payload"); }
+        lab.write(&format!("a/one.bin:{n}"), data.as_bytes());
+        lab.write("b/two.bin:annotation", b"memo");
+        let mut s = lab.compare("a", "b");
+        let readable = fs::read(lab.path("a/one.bin:annotation")).is_ok_and(|b| b == b"memo");
+        let out = run(&lab, &mut s, &["b/two.bin"], Action::Delete);
+        assert_eq!(out.files, readable as u64);
+        assert_eq!(lab.exists("b/two.bin"), !readable);
+        assert_eq!(fs::read(lab.path(&format!("a/one.bin:{n}"))).unwrap(), data.as_bytes());
+    }
+}
+
+#[test]
+fn last_copy_warning_is_per_file_even_when_main_bytes_match() {
+    for marked in ["a.jpg", "b.jpg"] {
+        let lab = Lab::new("per-target-backup");
+        let photo = jpg(5, 600, 450);
+        for name in ["a.jpg", "b.jpg", "c.jpg"] { lab.write(name, &photo); }
+        lab.write("large.jpg", &jpg(5, 1200, 900));
+        lab.write(&format!("{marked}:label"), b"memo");
+        lab.write("large.jpg:label", b"memo");
+        let s = lab.scan(&["."]);
+        let v = view(&s);
+        let ids = [key(&lab, &s, "a.jpg"), key(&lab, &s, "b.jpg")];
+        for action in [Action::Delete, Action::Recycle] {
+            let p = remove::plan_similar(&s, &v.images, &ids, action);
+            assert_eq!(p.keys().len(), 2);
+            assert_eq!(p.last_copies(&s), [key(&lab, &s, marked)]);
+        }
+    }
+}
+
+#[test]
+fn export_replaces_a_single_name_and_never_truncates_a_linked_workbook() {
+    let lab = Lab::new("export-linked");
+    let first = lab.write("original.xlsx", b"original bytes");
+    let report = lab.path("report.xlsx");
+    fs::hard_link(&first, &report).unwrap();
+    let s = lab.scan(&["."]);
+    let write = || chachong_lib::export::write(Path::new(&report), &s, &view(&s), &Default::default());
+    let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&report).unwrap();
+    assert!(write().is_err());
+    drop(lock);
+    assert_eq!(fs::read(&report).unwrap(), b"original bytes");
+    write().unwrap();
+    assert!(fs::read(&report).unwrap().starts_with(b"PK"));
+    assert_eq!(fs::read(&first).unwrap(), b"original bytes");
+}
+
 /// 按“相对路径”找到要勾的那一项
 fn key(lab: &Lab, snap: &Snapshot, rel: &str) -> u32 {
     let path = lab.path(rel);

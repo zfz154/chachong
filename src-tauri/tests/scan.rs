@@ -13,6 +13,75 @@ use chachong_lib::winfs::{verbatim, Reason};
 use common::*;
 
 #[test]
+fn excluded_alias_never_displaces_a_selected_physical_root() {
+    use chachong_lib::scan::check_roots_excluding;
+    let lab = Lab::new("exclude-before-merge");
+    lab.write("real/child/a.dat", b"same");
+    lab.write("other/b.dat", b"same");
+    lab.write("skip/info", b"unused");
+    lab.junction("skip/alias", "real");
+    for paths in [["skip/alias", "real"], ["real", "skip/alias"], ["skip/alias", "real/child"]] {
+        let roots = vec![lab.path(paths[0]), lab.path(paths[1]), lab.path("other")];
+        let exclude = vec![lab.path("skip")];
+        let accepted = check_roots_excluding(Mode::Find, &roots, &exclude).unwrap();
+        assert_eq!(accepted.len(), 2);
+        assert!(!accepted.contains(&lab.path("skip/alias")));
+        let req = Request { mode: Mode::Find, roots, exclude, images: false, videos: false, clips: false,
+            docs: false, ai: false, songs: false, setups: false };
+        let s = scan(&req, &memory(), &Control::default(), &Progress::default()).unwrap();
+        assert_eq!(s.roots, accepted);
+        assert_eq!(view(&s).groups.len(), 1);
+    }
+}
+
+#[test]
+fn shared_hardlink_does_not_hide_an_independent_copy_in_compare() {
+    let lab = Lab::new("compare-shared");
+    let file = lab.write("a/x.dat", b"data");
+    fs::create_dir(verbatim(&lab.path("b"))).unwrap();
+    fs::hard_link(verbatim(&file), verbatim(&lab.path("b/link.dat"))).unwrap();
+    let same = lab.compare("a", "b");
+    assert_eq!(same.stats.sides.map(|s| s.matched), [1, 1]);
+    assert!(view(&same).groups.is_empty());
+    lab.write("a/y.dat", b"data");
+    for (a, b, saving) in [("a", "b", 0), ("b", "a", 4)] {
+        let v = view(&lab.compare(a, b));
+        assert_eq!(v.groups.len(), 1);
+        let g = &v.groups[0];
+        assert_eq!(g.saving, saving);
+        assert_eq!(g.items.len(), 2);
+        assert_eq!(g.items.iter().map(|i| i.side).sum::<u8>(), 1);
+        assert!(g.items.iter().all(|i| !i.tick || i.side == 1 && i.flags & view::FLAG_HARD_LINK == 0));
+    }
+}
+
+#[test]
+fn trash_names_and_portable_configurations_do_not_supply_default_targets() {
+    let lab = Lab::new("recycle-extra");
+    lab.write("real/work.txt", b"kept");
+    for folder in ["@RecycleBin", "RECYCLER", "Recycled", "Trash/files"] {
+        lab.write(&format!("{folder}/work.txt"), b"kept");
+        assert!(check_roots(Mode::Find, &[lab.path(folder)]).is_err());
+    }
+    assert_eq!(lab.scan(&["."]).stats.files, 1);
+    for (i, name) in ["settings.xml", "storage.dat", "prefs.ini", "settings.json"].iter().enumerate() {
+        let base = format!("portable{i}");
+        lab.write(&format!("{base}/reader.exe"), b"fixture");
+        lab.write(&format!("{base}/{name}"), b"settings");
+        lab.write(&format!("{base}/cache/work.txt"), b"kept");
+        for root in [&base, &format!("{base}/cache")] {
+            let v = view(&lab.compare("real", root));
+            assert_eq!(v.groups.len(), 1);
+            assert!(v.groups[0].items.iter().all(|i| !i.tick));
+        }
+    }
+    lab.write("downloads/setup.exe", b"unused");
+    lab.write("downloads/work.txt", b"kept");
+    lab.write("downloads/random.dat", b"random");
+    assert!(view(&lab.compare("real", "downloads")).groups[0].items.iter().any(|i| i.tick));
+}
+
+#[test]
 fn distinct_unicode_roots_are_not_dropped_or_given_the_same_priority() {
     let lab = Lab::new("unicode-roots");
     for (one,two) in [("K", "K"), ("Å", "Å"), ("İ", "i\u{307}")] {

@@ -19,7 +19,7 @@ use crate::winfs::{self, handle_info, Identity, Reason, Volume};
 use crate::{picture, winfs::HandleInfo};
 
 /// 相机原片（RAW）和它的 JPG 是故意成对存的，不比；图标、矢量图也不比
-const IMAGES: &str = "jpg jpeg jfif png apng gif bmp webp heic heif avif tif tiff";
+const IMAGES: &str = "jpg jpeg jfif mpo png apng gif bmp webp heic heif avif tif tiff";
 const SONGS: &str = "mp3 flac wav aac m4a ogg oga ape wma opus dsf dff aiff aif wv tta tak mka";
 const SETUPS: &str = "exe msi msix msixbundle appx appxbundle apk xapk";
 const VIDEOS: &str = "mp4 mkv avi mov wmv flv ts m2ts mts webm m4v mpg mpeg rmvb rm 3gp vob f4v";
@@ -150,7 +150,7 @@ fn look_at_image(c: &Candidate) -> Result<(Look, Vec<Detail>, HandleInfo), Fail>
     file.read_to_end(&mut bytes)?;
     unchanged(&info, &handle_info(&file)?)?;
     drop(file);
-    let picture::ScanImage { pixels, full: (width, height), frames, pixel_hash, alpha, cover, frame_ms, loops, color_profile, flat_graphic, motion, annotation } =
+    let picture::ScanImage { pixels, full: (width, height), frames, pixel_hash, alpha, cover, frame_ms, loops, color_profile, flat_graphic, motion, annotation, resolution, unverified_frames } =
         picture::inspect(&bytes, similar::SIDE as u32).ok_or(Fail::Reason(Reason::NoPicture))?;
     if width.min(height) < TINY {
         return Err(Fail::Ignore);
@@ -162,7 +162,7 @@ fn look_at_image(c: &Candidate) -> Result<(Look, Vec<Detail>, HandleInfo), Fail>
         sampled: false,
         links: info.links,
         identity: info.identity.map(|i| (i.volume, i.id)),
-        media: Media { width, height, frames, alpha, cover, frame_ms, loops, color_profile, flat_graphic, motion, annotation, ..Default::default() },
+        media: Media { width, height, frames, alpha, cover, frame_ms, loops, color_profile, flat_graphic, motion, annotation, resolution, unverified_frames, ..Default::default() },
         marks: vec![detail.mark()],
     };
     Ok((look, vec![detail], info))
@@ -245,10 +245,10 @@ fn key(id: u32, seconds: f32) -> Key {
     (id, (seconds * 1000.0) as u32)
 }
 
-/// 首页只挑候选，后续每一帧或每一页都必须达标。某一页解不开就不保存这次评分。
-fn check_pages(
-    paths: [&str; 2], frames: u32, covers: [bool; 2], mut score: f32, ctl: &Control, skips: &Mutex<Vec<Skip>>,
-) -> Result<Option<f32>, Cancelled> {
+/// 首页只挑候选，所有页必须在同一个方向下达标。某一页解不开就不保存这次评分。
+pub(crate) fn check_pages(
+    paths: [&str; 2], frames: u32, covers: [bool; 2], rotated: bool, ctl: &Control, skips: &Mutex<Vec<Skip>>,
+) -> Result<Option<(f32, u8)>, Cancelled> {
     let unreadable = |path: &str| {
         let mut list = lock(skips);
         if !list.iter().any(|s| s.path == path) {
@@ -256,23 +256,47 @@ fn check_pages(
         }
         Ok(None)
     };
-    let Some(mut left) = picture::Pages::open(paths[0], frames, covers[0]) else { return unreadable(paths[0]) };
-    let Some(mut right) = picture::Pages::open(paths[1], frames, covers[1]) else { return unreadable(paths[1]) };
-    for i in 1..frames {
+    let side = similar::SIDE as u32;
+    let Some(mut left) = picture::Pages::open(paths[0], frames, covers[0], side) else { return unreadable(paths[0]) };
+    let Some(mut right) = picture::Pages::open(paths[1], frames, covers[1], side) else { return unreadable(paths[1]) };
+    let ways = if rotated { 1u8..8 } else { 0..1 };
+    let mut scores = [100f32; 8];
+    for i in 0..frames {
         ctl.checkpoint()?;
-        let Some((a, (w, h))) = left.square(i, similar::SIDE as u32) else { return unreadable(paths[0]) };
-        let Some((b, (x, y))) = right.square(i, similar::SIDE as u32) else { return unreadable(paths[1]) };
-        if ((w as f32 / h as f32).ln() - (x as f32 / y as f32).ln()).abs() > 0.05 {
-            return Ok(Some(0.0));
+        let Some((a, (w, h))) = left.square(i, side) else { return unreadable(paths[0]) };
+        let Some((b, (x, y))) = right.square(i, side) else { return unreadable(paths[1]) };
+        for way in ways.clone() {
+            let score = &mut scores[way as usize];
+            if *score < similar::LOWEST { continue; }
+            let (w, h) = if way % 2 == 0 { (w, h) } else { (h, w) };
+            if ((w as f32 / h as f32).ln() - (x as f32 / y as f32).ln()).abs() > 0.05 {
+                *score = 0.0;
+                continue;
+            }
+            let turned;
+            let page = if way == 0 { &a } else { turned = crate::fit::turn_page(&a, way); &turned };
+            if *page != b {
+                *score = score.min(similar::compare(&Detail::new(page), &Detail::new(&b))).min(99.0);
+            }
         }
-        if a != b {
-            score = score.min(similar::compare(&Detail::new(&a), &Detail::new(&b))).min(99.0);
-        }
-        if score < similar::LOWEST {
-            break;
-        }
+        if ways.clone().all(|way| scores[way as usize] < similar::LOWEST) { break; }
     }
-    Ok(Some(score))
+    Ok(ways.map(|way| (scores[way as usize], way)).max_by(|a, b| a.0.total_cmp(&b.0)))
+}
+
+fn resized_image_change(paths: [&str; 2], a: &Media, b: &Media) -> Option<bool> {
+    let w = a.width.min(b.width);
+    let h = a.height.min(b.height);
+    let edge = w.max(h);
+    if edge > 4096 { return None; }
+    let read = |path: &str| {
+        let image = picture::load(path, edge).ok()?;
+        if (image.width, image.height) != (w, h) { return None; }
+        Some(image.pixels.chunks_exact(4).map(|p|
+            ((299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32 + 500) / 1000) as u8
+        ).collect::<Vec<_>>())
+    };
+    Some(similar::resized_change(&read(paths[0])?, &read(paths[1])?, w as usize, h as usize, 8))
 }
 
 pub(crate) fn look(kind: Kind, list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &Control, prog: &Progress) -> Result<Found, Cancelled> {
@@ -403,17 +427,26 @@ pub(crate) fn look(kind: Kind, list: &[Candidate], volumes: &[Volume], cache: &C
                     Kind::Image => (similar::compare(&a[0], &b[0]), u8::from(similar::local_change(&a[0], &b[0]))),
                     _ => similar::compare_frames(a, b),
                 });
-                if let Some((first, _)) = score.filter(|(s, _)| *s >= similar::LOWEST && of(pair.0).media.frames > 1) {
+                if score.is_some_and(|(s, _)| s >= similar::LOWEST && of(pair.0).media.frames > 1) {
                     let paths = [&list[pair.0 as usize].path[..], &list[pair.1 as usize].path[..]];
                     let covers = [of(pair.0).media.cover, of(pair.1).media.cover];
-                    score = check_pages(paths, of(pair.0).media.frames, covers, first, ctl, &skips)?.map(|s| (s, 0));
+                    score = check_pages(paths, of(pair.0).media.frames, covers, false, ctl, &skips)?;
                 }
                 prog.done.fetch_add(1, Relaxed);
                 Ok(score.map(|(s, d)| (pair.0, pair.1, s, d)))
             })
             .collect();
         let mut scored: Vec<_> = scored?.into_iter().flatten().collect();
-        if kind == Kind::Video {
+        if kind == Kind::Image {
+            for (a, b, score, mask) in &mut scored {
+                let (x, y) = (&of(*a).media, &of(*b).media);
+                if *score < similar::LOWEST || *mask != 0 || x.frames != 1 || x.unverified_frames || y.unverified_frames
+                    || x.flat_graphic || y.flat_graphic || (x.width, x.height) == (y.width, y.height) { continue; }
+                ctl.checkpoint()?;
+                let paths = [list[*a as usize].path.as_str(), list[*b as usize].path.as_str()];
+                *mask = u8::from(resized_image_change(paths, x, y).unwrap_or(true));
+            }
+        } else if kind == Kind::Video {
             for (a, b, score, mask) in &mut scored {
                 ctl.checkpoint()?;
                 if *score < similar::LOWEST || *mask != 0 || of(*a).media.seconds > 60.0
@@ -430,7 +463,17 @@ pub(crate) fn look(kind: Kind, list: &[Candidate], volumes: &[Volume], cache: &C
                     }
                 }
                 let (x, y) = (&of(*a).media, &of(*b).media);
-                *mask = video::different_intervals(&overview[a], &overview[b], (x.width, x.height) == (y.width, y.height));
+                let same_size = (x.width, x.height) == (y.width, y.height);
+                *mask = video::different_intervals(&overview[a], &overview[b], same_size);
+                if *mask == 0 && !same_size {
+                    let paths = [list[*a as usize].path.as_str(), list[*b as usize].path.as_str()];
+                    let dims = (x.width.min(y.width), x.height.min(y.height));
+                    *mask = match video::resized_intervals(paths, dims, &overview[a], ctl) {
+                        Ok(mask) => mask,
+                        Err(VideoFail::Cancelled) => return Err(Cancelled),
+                        Err(_) => u8::MAX,
+                    };
+                }
             }
         }
         cache.save_scores(scored.iter().map(|&(a, b, score, d)| (&of(a).hash, &of(b).hash, score, d)));

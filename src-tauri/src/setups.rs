@@ -125,11 +125,12 @@ fn msi_info(path: &str) -> Option<Written> {
 /// 有这些字样的是不同的种类，不能互相替代。越长的越先找
 const VARIANTS: &[(&str, &str)] = &[
     ("linux64", "linux64"), ("linux32", "linux32"),
-    ("windows11", "win11"), ("windows10", "win10"), ("windows8.1", "win8"), ("windows8", "win8"), ("windows7", "win7"),
-    ("windows 11", "win11"), ("windows 10", "win10"), ("windows 8.1", "win8"), ("windows 8", "win8"), ("windows 7", "win7"), ("windows xp", "xp"),
-    ("win8.1", "win8"), ("win11", "win11"), ("win10", "win10"), ("win8", "win8"), ("win7", "win7"), ("winxp", "xp"),
+    ("windows11", "win11"), ("windows10", "win10"), ("windows8.1", "win8.1"), ("windows8", "win8"), ("windows7", "win7"),
+    ("windows 11", "win11"), ("windows 10", "win10"), ("windows 8.1", "win8.1"), ("windows 8", "win8"), ("windows 7", "win7"), ("windows xp", "xp"),
+    ("win8.1", "win8.1"), ("win11", "win11"), ("win10", "win10"), ("win8", "win8"), ("win7", "win7"), ("winxp", "xp"),
+    ("server2016", "winserver2016"), ("server2019", "winserver2019"), ("server2022", "winserver2022"), ("server2025", "winserver2025"),
     ("arm64-v8a", "arm64"), ("aarch64", "arm64"), ("arm64ec", "arm64ec"), ("arm64", "arm64"),
-    ("armeabi-v7a", "arm"), ("armv7a", "arm"), ("armv8a", "arm64"), ("armv7", "arm"),
+    ("armeabi-v7a", "arm"), ("armv7a", "arm"), ("armv8a", "arm64"), ("armv7", "arm"), ("arm32", "arm"),
     ("x86_64", "64"), ("x86-64", "64"), ("amd64", "64"), ("win64", "64"), ("64-bit", "64"), ("64 bit", "64"), ("64bit", "64"), ("64位", "64"), ("64 位", "64"), ("x64", "64"),
     ("win32", "32"), ("32-bit", "32"), ("32 bit", "32"), ("32bit", "32"), ("32位", "32"), ("32 位", "32"), ("ia32", "32"), ("i386", "32"), ("i686", "32"), ("x86", "32"),
     ("universal", "universal"), ("portable", "portable"), ("便携版", "portable"), ("绿色版", "portable"), ("单文件版", "portable"),
@@ -172,7 +173,8 @@ fn take_variants(text: &mut String) -> Vec<String> {
                 && !(word.starts_with('x') && text[..at].ends_with("linu"));
             let platform = kind.starts_with("win") || kind.starts_with("linux") || *kind == "xp";
             let followed_by_setup = (arch || platform) && (NOISE.iter().any(|s| rest.starts_with(s))
-                || rest.starts_with("pro") || rest.starts_with("ec")
+                || arch && rest.starts_with(|c: char| c.is_ascii_alphabetic())
+                || platform && VARIANTS.iter().any(|(label, ty)| matches!(*ty, "32" | "64" | "arm" | "arm64" | "arm64ec") && rest.starts_with(label))
                 || rest.strip_prefix('v').is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit())));
             if (before && !arch && !platform && word.starts_with(|c: char| c.is_ascii_alphabetic()) && !text[..at].ends_with("setup"))
                 || (after && !followed_by_setup && word.ends_with(|c: char| c.is_ascii_digit())) {
@@ -198,10 +200,10 @@ fn dotted(text: &str) -> String {
         .to_string()
 }
 
-/// 只认紧连点分版本的预发布后缀，不把产品名称中的 beta 等字样当版本。
+/// 只认紧连版本的预发布标记，不把产品名称中的 beta 等字样当版本。
 fn preview(text: &str, version: &str) -> Option<(u8, u64, String)> {
     if version.is_empty() { return None; }
-    let (_, tail) = text.split_once(version)?;
+    let (head, tail) = text.split_once(version)?;
     let suffix = tail.trim_start_matches(['-', '_', ' ', '.']);
     for (rank, label) in ["alpha", "beta", "preview", "rc"].iter().enumerate() {
         let Some(rest) = suffix.strip_prefix(label) else { continue };
@@ -209,7 +211,33 @@ fn preview(text: &str, version: &str) -> Option<(u8, u64, String)> {
         let digits: String = rest.trim_start_matches(['.', '-', '_', ' ']).chars().take_while(char::is_ascii_digit).collect();
         return Some((rank as u8, digits.parse().unwrap_or_default(), format!("-{label}{digits}")));
     }
+    let prefix = head.trim_end_matches(['-', '_', ' ', '.']);
+    if prefix.len() != head.len() {
+        let last = prefix.rsplit(['-', '_', ' ', '.']).next()?;
+        for (rank, label) in ["alpha", "beta", "preview", "rc"].iter().enumerate() {
+            if last == *label { return Some((rank as u8, 0, format!("-{label}"))); }
+        }
+    }
     None
+}
+
+/// 单段数字只在带明确预发布后缀时作为版本。普通文件名中的数字沿用原有规则。
+fn stage_base(text: &str) -> String {
+    let base = dotted(text);
+    if !base.is_empty() { return base; }
+    let Some(start) = text.find(|c: char| c.is_ascii_digit()) else { return base };
+    if start > 0 && !text[..start].ends_with(['-', '_', ' ']) { return base; }
+    let tail = &text[start..];
+    let n = tail.bytes().take_while(u8::is_ascii_digit).count();
+    let number = &tail[..n];
+    if preview(tail, number).is_some() { number.to_string() } else { base }
+}
+
+/// 阶段号不是修订号。1.2.3-beta2 的基础版本是 1.2.3，不能算作 1.2.3.2。
+fn version_numbers(version: &str) -> Vec<u64> {
+    let lower = version.to_ascii_lowercase();
+    let base = stage_base(&lower);
+    if preview(&lower, &base).is_some() { numbers(&base) } else { numbers(version) }
 }
 
 fn without_noise(text: &str) -> String {
@@ -264,7 +292,13 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
     let mut product_text = w.product.to_lowercase();
     variants.extend(take_variants(&mut product_text));
     let mut about_text = w.about.to_lowercase();
-    take_variants(&mut about_text);
+    variants.extend(take_variants(&mut about_text));
+    // 文件名和说明都以同一个独立的版本名结尾时才采信，避免把产品名中的 Pro 当类别。
+    for edition in ["home", "pro"] {
+        if [&stem_text, &about_text].iter().all(|s| s.trim_end().rsplit(['-', '_', ' ']).next() == Some(edition)) {
+            variants.push(edition.to_string());
+        }
+    }
     variants.sort_unstable();
     variants.dedup();
     // 没写的多半就是 32 位；和别的写在一起的（x64_x86）是另一种
@@ -283,15 +317,24 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
     let product = titled.clone().or_else(|| known(&bare_title(&about_text)));
     let installs = ["setup", "install", "安装"].iter().any(|s| lower.contains(s) || w.about.to_lowercase().contains(s) || w.product.to_lowercase().contains(s)) || family != "exe";
     let title = dotted(&product_text);
-    let from_name = dotted(&stem_text);
-    let digits = numbers(&stem_text);
+    let from_name = stage_base(&stem_text);
+    let digits = if !from_name.is_empty() && !from_name.contains('.') { numbers(&from_name) } else { numbers(&stem_text) };
     let inside = Some(w.version.replace(", ", ".")).filter(|v| numbers(v).iter().any(|n| *n > 0)).unwrap_or_default();
+    let internal = version_numbers(&inside);
     let shown = |v: &str| v.split([' ', '+']).next().unwrap_or("").chars().take(24).collect::<String>();
-    let mut version = if !title.is_empty() && !numbers(&inside).starts_with(&numbers(&title)) {
+    let mut version = if !title.is_empty() && !internal.starts_with(&numbers(&title)) {
         title.clone()
     } else if !inside.is_empty() { shown(&inside) } else { from_name.clone() };
-    if let Some((_, _, suffix)) = preview(&product_text, &title).or_else(|| preview(&stem_text, &from_name)) {
-        if version == title || version == from_name { version.push_str(&suffix); }
+    // 资源经常只给四段数字，1.2.3.0 与文件名 1.2.3 的阶段信息可以合并。
+    let base = version_numbers(&version);
+    let lower_inside = inside.to_ascii_lowercase();
+    for (source, number) in [(&lower_inside, stage_base(&lower_inside)), (&product_text, title.clone()), (&stem_text, from_name.clone())] {
+        if numbers(&number) != base { continue; }
+        if let Some((_, _, suffix)) = preview(source, &number) {
+            let preferred = dotted(&version);
+            version = if preferred.is_empty() { number } else { preferred } + &suffix;
+            break;
+        }
     }
     Setup {
         name: if titled.is_some() { w.product.clone() } else if product.is_some() { w.about.clone() } else { String::new() },
@@ -303,7 +346,7 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
         // 文件里写的常常更细：软件名里是 3.2，里面是 3.2.5
         version,
         titled: if title.is_empty() { vec![] } else { numbers(&title) },
-        inside: numbers(&inside).into_iter().take(if inside.is_empty() { 0 } else { 8 }).collect(),
+        inside: internal.into_iter().take(8).collect(),
         dotted: if from_name.is_empty() { vec![] } else { numbers(&from_name) },
         digits,
     }
@@ -333,6 +376,10 @@ pub fn newer(a: &Setup, b: &Setup) -> Option<Ordering> {
         return Some(title);
     }
     let (inside, name) = (differ(&a.inside, &b.inside), differ(&a.dotted, &b.dotted));
+    let stage = |s: &Setup| {
+        let version = s.version.to_ascii_lowercase();
+        preview(&version, &stage_base(&version)).map_or((u8::MAX, 0), |(rank, number, _)| (rank, number))
+    };
     match (inside, name) {
         (Some(x), Some(y)) if x != Ordering::Equal && y != Ordering::Equal => (x == y).then_some(x),
         (Some(Ordering::Equal) | None, Some(y)) if y != Ordering::Equal => Some(y),
@@ -341,11 +388,9 @@ pub fn newer(a: &Setup, b: &Setup) -> Option<Ordering> {
         (x, None) if a.stem.is_some() && a.stem == b.stem && a.digits.len() == b.digits.len() && !a.digits.is_empty() && a.digits != b.digits => {
             x.map_or(true, |x| x == Ordering::Equal).then(|| a.digits.cmp(&b.digits))
         }
-        (x, y) => x.or(y).map(|order| order.then_with(|| {
-            let stage = |s: &Setup| preview(&s.version, &dotted(&s.version))
-                .map_or((u8::MAX, 0), |(rank, number, _)| (rank, number));
-            stage(a).cmp(&stage(b))
-        })),
+        (None, None) if a.stem.is_some() && a.stem == b.stem && a.digits.len() == 1 && a.digits == b.digits
+            && [a, b].iter().any(|s| !s.version.contains('.') && stage(s).0 != u8::MAX) => Some(stage(a).cmp(&stage(b))),
+        (x, y) => x.or(y).map(|order| order.then_with(|| stage(a).cmp(&stage(b)))),
     }
 }
 
@@ -507,7 +552,7 @@ pub(crate) fn package_info(file: &std::fs::File, extension: &str) -> Option<Setu
     let product = Some(format!("{}/{}", read("Publisher"), name));
     Some(Setup {
         name: name.to_string(), product, installs: true, variant,
-        version: version.to_string(), inside: numbers(version), version_code,
+        version: version.to_string(), inside: version_numbers(version), version_code,
         ..Default::default()
     })
 }
@@ -647,6 +692,43 @@ mod tests {
             ids
         };
         assert_ne!(bundle("zh-CN"),bundle("en-US"));
+    }
+
+    #[test]
+    fn resource_stage_is_separate_from_the_release_version() {
+        let setup = |file: &str, resource: &str| {
+            recognize(&format!("GridDeskSetup-1.2.3{file}.exe"), Some(&w("GridDesk", "Setup", resource)))
+        };
+        let stable = setup("", "1.2.3");
+        for beta in [setup("", "1.2.3-Beta2"), setup("-rc3", "1.2.3-rc3"), setup("-beta2", "1.2.3.0")] {
+            assert_eq!(beta.inside, [1, 2, 3]);
+            assert!(same(&stable, &beta));
+            assert_eq!(newer(&stable, &beta), Some(Ordering::Greater));
+            assert_eq!(newer(&beta, &stable), Some(Ordering::Less));
+        }
+        assert_eq!(newer(&setup("", "1.2.3-beta2"), &setup("", "1.2.3-beta10")), Some(Ordering::Less));
+        assert_eq!(newer(&setup("", "1.2.3-beta10"), &setup("", "1.2.3-rc1")), Some(Ordering::Less));
+        let stable = by_name("GridDeskSetup-2.exe");
+        let rc = by_name("GridDeskSetup-2-rc1.exe");
+        assert!(same(&stable, &rc));
+        assert_eq!(newer(&rc, &stable), Some(Ordering::Less));
+        assert_eq!(newer(&by_name("GridDeskSetup-2-beta5.exe"), &rc), Some(Ordering::Less));
+        assert_eq!(newer(&by_name("GridDeskSetup-2.exe"), &by_name("GridDeskSetup-2 (1).exe")), None);
+    }
+
+    #[test]
+    fn file_description_and_attached_architecture_identify_the_package() {
+        let setup = |arch| recognize("GridDeskSetup.exe", Some(&w("GridDesk", &format!("Setup {arch}"), "1.2.3")));
+        assert!(!same(&setup("X86"), &setup("X64")));
+        for suffix in ["Enterprise", "Lite", "zh-CN"] {
+            let app = |arch| by_name(&format!("GridDeskSetup-{arch}{suffix}-1.2.exe"));
+            assert!(!same(&app("x86"), &app("x64")));
+        }
+        assert!(!same(&by_name("GridDeskSetup-Win10x64-1.2.exe"), &by_name("GridDeskSetup-Win11x64-1.3.exe")));
+        assert!(same(&by_name("GridDeskSetup-Win10x64-1.2.exe"), &by_name("GridDeskSetup-Win10-x64-1.3.exe")));
+        let edition = |label| recognize(&format!("GridDeskSetup-1.2-{label}.exe"), Some(&w("GridDesk", &format!("Setup {label}"), "1.2")));
+        assert!(!same(&edition("Home"), &edition("Pro")));
+        assert!(same(&edition("HomeWise"), &edition("Product")));
     }
 
     #[test]

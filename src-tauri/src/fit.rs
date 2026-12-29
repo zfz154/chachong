@@ -141,7 +141,7 @@ fn stretch(gray: &[f32], x: f32, y: f32, w: f32, h: f32) -> Vec<f32> {
 }
 
 /// 翻转、旋转以后的样子
-fn turned(gray: &[f32], side: usize, mirrored: bool, turns: u8) -> Vec<f32> {
+fn turned<T: Copy>(gray: &[T], side: usize, mirrored: bool, turns: u8) -> Vec<T> {
     let last = side - 1;
     let mut out = Vec::with_capacity(side * side);
     for y in 0..side {
@@ -156,6 +156,11 @@ fn turned(gray: &[f32], side: usize, mirrored: bool, turns: u8) -> Vec<f32> {
         }
     }
     out
+}
+
+/// 多帧图的每一页都按同一种方式摆正。这里保留颜色，防止把不同色的纯色帧算作相同。
+pub(crate) fn turn_page(rgb: &[u8], way: u8) -> Vec<u8> {
+    turned(rgb.as_chunks::<3>().0, similar::SIDE, way >= 4, way % 4).into_flattened()
 }
 
 /// 减去平均，再把长度变成 1；没有花纹的返回空的

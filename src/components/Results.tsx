@@ -171,6 +171,9 @@ function Summary({ result, tab }: { result: Result; tab: Tab }) {
           <p>
             B 侧{s.removed > 0 ? "现剩" : "发现"} <b>{count(b.files)}</b> 个文件，与 A 侧主内容相同的 <b>{count(b.matched)}</b> 个，未匹配 {count(Math.max(0, b.files - b.matched - b.unchecked))} 个，未核验 {count(b.unchecked)} 个。A 侧{s.removed > 0 ? "现剩" : "发现"} {count(a.files)} 个，全部保留。
           </p>
+          {b.matched > 0 && groups.length === 0 && (
+            <p className="callout">两侧的硬链接指向同一份数据，计入匹配数量。没有独立副本可清理。</p>
+          )}
           {(a.streams > 0 || b.streams > 0) && (
             <p className="callout">
               匹配文件中，A 侧 {count(a.streams)} 个、B 侧 {count(b.streams)} 个含附加数据流、扩展属性或无法确认。主内容相同不代表附加数据已备份。
@@ -237,6 +240,7 @@ export function ResultsPane(p: {
               ref={search}
               value={text}
               placeholder="搜文件名或文件夹"
+              title="单个空格分隔关键词，连续空格按原文查找"
               aria-label="搜索"
               spellCheck={false}
               onChange={(e) => set({ text: e.target.value })}

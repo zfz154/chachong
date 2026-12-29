@@ -87,6 +87,19 @@ fn sketch(spans: &[u64]) -> (u32, Vec<u64>) {
     (level, marks)
 }
 
+/// 序号、单价可能在任一列。每次遮住一个数值，余下各词连同位置决定行记号。
+/// 用可抵消的逐项散列，避免每换一列就重读整行。
+fn row_keys(row: &[Token]) -> Vec<u64> {
+    if row.len() < 3 || !row.iter().any(|t| t.numeric) && !row.last().unwrap().table_end {
+        return vec![];
+    }
+    let part = |i: usize, t: &Token| mix(t.hash ^ mix(i as u64));
+    let full = row.iter().enumerate().fold(mix(row.len() as u64), |s, (i, t)| s ^ part(i, t));
+    row.iter().enumerate().filter_map(|(i, t)| {
+        (t.numeric || t.table_end).then(|| mix(full ^ part(i, t) ^ i as u64))
+    }).collect()
+}
+
 /// 报价单中相邻价格之间常不足八个词，挑候选用较短的片段，细比仍要核实原文。
 /// 长文另取每个最短可查区间中的最小记号。这样即使全局抽样没有抽到短条款，
 /// 完整嵌入的条款也会在两边产生一致的局部记号，无需把长文的所有片段留在缓存。
@@ -94,13 +107,22 @@ fn candidate_marks(tokens: &[Token]) -> (u32, Vec<u64>) {
     const SEED: usize = 4;
     const WIDTH: usize = SHORTEST - SEED + 1;
     let mut ids = windows(tokens, SEED);
-    // 短行的最后一个词往往是单价。只靠连续四词会让每个片段都包含价格。
-    // 补充行内序号和品名的记号，候选仍要逐词核实全部单元格。
-    for row in tokens.split_inclusive(|t| t.table_end) {
-        if row.len() >= 3 && row.last().is_some_and(|t| t.table_end) {
-            ids.push(row[..row.len()-1].iter().fold(41, |s, t| mix(s ^ t.hash)));
+    // 重复模板的共同文字去重后可能只剩十几个记号。按出现次数编号，
+    // 同一行出现一百次的两份报价仍会有一百个共同记号。
+    let mut rows = Vec::new();
+    for row in tokens.split_inclusive(|t| t.line_end) {
+        let keys = row_keys(row);
+        if keys.len() > 1 {
+            // 表中同时含序号和价格时，再按其余文字与数值位置抽一个模板记号。
+            rows.push(row.iter().fold(41u64, |s, t| mix(s.rotate_left(7) ^ if t.numeric { 0 } else { t.hash })));
         }
+        rows.extend(keys);
     }
+    rows.sort_unstable();
+    for group in rows.chunk_by(|a, b| a == b) {
+        ids.extend((0..group.len()).map(|n| mix(group[0] ^ n as u64)));
+    }
+    drop(rows);
     let (level, mut marks) = sketch(&ids);
     if level == 0 { return (level, marks); }
     let mut queue = VecDeque::<usize>::with_capacity(WIDTH);
@@ -180,7 +202,7 @@ pub struct Sheet {
     ends: Vec<bool>,
     words: Vec<u64>,
     spans: Vec<(u64, u32)>,
-    rows: Vec<std::ops::Range<usize>>,
+    rows: Vec<(std::ops::Range<usize>, Vec<u64>)>,
 }
 
 impl Sheet {
@@ -189,29 +211,49 @@ impl Sheet {
         spans.sort_unstable();
         let mut rows = Vec::new();
         let mut first = 0;
-        for (i, token) in tokens.iter().enumerate() {
-            if token.table_end {
-                if i >= first + 2 { rows.push(first..i + 1); }
-                first = i + 1;
+        if tokens.iter().any(|t| t.numeric || t.table_end) {
+            for row in tokens.split_inclusive(|t| t.line_end) {
+                rows.push((first..first + row.len(), row_keys(row)));
+                first += row.len();
             }
         }
         Sheet { ends: tokens.iter().map(|t| t.ends || t.table_end).collect(), words: tokens.iter().map(|t| t.hash).collect(), spans, rows }
     }
 }
 
-// 行的公共部分必须逐词相等。相同序号及品名重复出现时，每一行只配一次。
+// 优先配完全相同的行，剩下的只能相差一词。行记号只负责定位，逐词核对，每行只配一次。
 fn table_coverage(a: &Sheet, b: &Sheet) -> (Vec<bool>, Vec<bool>) {
-    let mut rows: HashMap<&[u64], VecDeque<usize>> = HashMap::new();
-    for row in &b.rows {
-        rows.entry(&b.words[row.start..row.end-1]).or_default().push_back(row.start);
-    }
     let (mut left, mut right) = (vec![false; a.words.len()], vec![false; b.words.len()]);
-    for row in &a.rows {
-        if let Some(start) = rows.get_mut(&a.words[row.start..row.end-1]).and_then(VecDeque::pop_front) {
-            for (i, j) in row.clone().zip(start..) {
-                left[i] = a.words[i] == b.words[j];
-                right[j] = left[i];
+    let mut exact: HashMap<&[u64], VecDeque<usize>> = HashMap::new();
+    let mut by_key = HashMap::<u64, VecDeque<usize>>::new();
+    let mut used = vec![false; b.rows.len()];
+    for (i, (row, keys)) in b.rows.iter().enumerate() {
+        exact.entry(&b.words[row.clone()]).or_default().push_back(i);
+        for &k in keys { by_key.entry(k).or_default().push_back(i); }
+    }
+    for (row, _) in &a.rows {
+        if let Some(i) = exact.get_mut(&a.words[row.clone()]).and_then(VecDeque::pop_front) {
+            used[i] = true;
+            left[row.clone()].fill(true);
+            right[b.rows[i].0.clone()].fill(true);
+        }
+    }
+    for (row, keys) in &a.rows {
+        if left[row.start] { continue; }
+        for key in keys {
+            let Some(matches) = by_key.get_mut(key) else { continue };
+            while matches.front().is_some_and(|&i| used[i]) { matches.pop_front(); }
+            let Some(i) = matches.pop_front() else { continue };
+            let other = &b.rows[i].0;
+            if row.len() != other.len() { continue; }
+            let pairs = row.clone().zip(other.clone());
+            if pairs.clone().filter(|&(p, q)| a.words[p] != b.words[q]).count() != 1 { continue; }
+            used[i] = true;
+            for (p, q) in pairs {
+                left[p] = a.words[p] == b.words[q];
+                right[q] = left[p];
             }
+            break;
         }
     }
     (left, right)
@@ -544,6 +586,43 @@ mod tests {
         assert_eq!(gone(&x, &changed), (1, 1));
         assert_eq!(gone(&x, &y), (100, 100));
         assert_eq!(score((100, 200), (0, 100)), 100.0);
+    }
+
+    #[test]
+    fn repeated_quotes_survive_sampling_and_insertions() {
+        let compare = |a: &str, b: &str, expected| {
+            let gist = |text: &str| {
+                let tokens = words::tokens(text);
+                let (level, marks) = candidate_marks(&tokens);
+                Gist { hash: [0; 32], normalized: normalized(&tokens), links: 1, identity: None, chars: tokens.len() as u32, level, marks }
+            };
+            assert_eq!(candidates(&[&gist(a), &gist(b)], &Control::default()).unwrap(), (vec![(0, 1)], false));
+            assert_eq!(gone(a, b), expected);
+            assert_eq!(gone(b, a), (expected.1, expected.0));
+        };
+        for count in [30, 100, 300] {
+            for suffix in ["元整。", "元整，须按施工进度节点足额支付给甲方，未经签字不得变更。"] {
+                let text = |base: u32| (1..=count).map(|n| format!("本期应付工程合同含税金额人民币{}{suffix}\n", base+n)).collect::<String>();
+                compare(&text(1000), &text(4000), (count, count));
+            }
+        }
+        for sep in ["\t", " ", " | "] {
+            for pos in 0..=2 {
+                let quote = |base: u32, insert| {
+                    let mut rows = (1..=30).map(|n| {
+                        let mut row = vec![n.to_string(), "电缆".to_string()];
+                        row.insert(pos, (base+n).to_string());
+                        row.join(sep)
+                    }).collect::<Vec<_>>();
+                    if insert { rows.insert(11, ["31", "熔断器", "5001"].join(sep)); }
+                    rows.join("\n")
+                };
+                compare(&quote(1000, false), &quote(4000, false), (30, 30));
+                compare(&quote(1000, false), &quote(4000, true), (30, 35));
+            }
+        }
+        let quote = |base: u32| (1..=30).map(|n| format!("{n}\t电缆\t{}\t元\n", base+n)).collect::<String>();
+        compare(&quote(1000), &quote(4000).replace("12\t电缆", "31\t熔断器\t5001\n12\t电缆"), (30, 35));
     }
 
     #[test]

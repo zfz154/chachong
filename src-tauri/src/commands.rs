@@ -17,7 +17,7 @@ use crate::places::{is_executable, own_folder, same_path};
 use crate::remove::{self, Action, Log, Plan, Problem, Summary};
 use crate::scan::{self, Failure, Request};
 use crate::store::{Settings, Store, Ticks};
-use crate::view::{build, Prefs, View};
+use crate::view::{build, clip_warning, setup_facts, Prefs, SetupFacts, View};
 use crate::video::{self, VideoFail};
 use crate::difference::{self, Difference};
 use crate::words::TextFail;
@@ -61,12 +61,13 @@ pub enum Finished {
 pub struct App {
     pub store: Store,
     cache: Cache,
-    settings: Mutex<Settings>,
+    settings: Mutex<Option<Settings>>,
     snapshot: Mutex<Option<Arc<Snapshot>>>,
     /// 每次结果有变化就加一，界面靠它知道要不要重新取
     result_id: AtomicU64,
     job: Mutex<Option<Job>>,
-    finished: Mutex<Option<Finished>>,
+    finished: Mutex<Option<(u64, Finished)>>,
+    next_job: AtomicU64,
     plan: Mutex<Option<(u64, u64, Arc<Snapshot>, Plan)>>,
     next_plan: AtomicU64,
     /// 预览时临时查到的视频信息
@@ -98,25 +99,37 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl App {
     pub fn new(store: Store) -> Result<App, String> {
         let cache = Cache::open(&store.cache_path())?;
-        let settings = store.settings();
-        let snapshot = store.snapshot(settings.mode).map(Arc::new);
         Ok(App {
             store,
             cache,
-            settings: Mutex::new(settings),
-            result_id: AtomicU64::new(snapshot.is_some() as u64),
-            snapshot: Mutex::new(snapshot),
+            settings: Mutex::new(None),
+            result_id: AtomicU64::new(0),
+            snapshot: Mutex::new(None),
             job: Mutex::new(None),
             finished: Mutex::new(None),
+            next_job: AtomicU64::new(1),
             plan: Mutex::new(None),
             next_plan: AtomicU64::new(1),
             probed: Mutex::default(),
         })
     }
 
+    /// 首次读取和失败后的重试走同一条路径。未读成功时不能按空设置扫描或写回。
+    fn settings(&self) -> Result<Settings, String> {
+        let mut current = lock(&self.settings);
+        if let Some(s) = current.as_ref() { return Ok(s.clone()); }
+        let settings = self.store.settings()?;
+        let snapshot = self.store.snapshot(settings.mode).map(Arc::new);
+        self.result_id.store(snapshot.is_some() as u64, Relaxed);
+        *lock(&self.snapshot) = snapshot;
+        *current = Some(settings.clone());
+        Ok(settings)
+    }
+
     /// 结果编号、分组设置和文件编号必须来自同一时刻。
     fn selection(&self) -> Option<(u64, Arc<Snapshot>, Prefs)> {
         let settings = lock(&self.settings);
+        let settings = settings.as_ref()?;
         let current = lock(&self.snapshot);
         let snapshot = current.as_ref()?;
         let input = match settings.mode { Mode::Find => settings.roots.as_slice(), Mode::Compare => &settings.compare };
@@ -140,6 +153,13 @@ impl App {
         *lock(&self.plan) = None;
     }
 
+    fn dismiss(&self, id: u64) {
+        let mut finished = lock(&self.finished);
+        if finished.as_ref().is_some_and(|(current, _)| *current == id) {
+            *finished = None;
+        }
+    }
+
     fn current(&self) -> Result<Arc<Snapshot>, String> {
         self.selection().map(|(_, snapshot, _)| snapshot).ok_or_else(|| "扫描范围已变化，请重新扫描".into())
     }
@@ -161,6 +181,7 @@ impl App {
         work: impl FnOnce(&App, &Control, &Progress) -> Finished + Send + 'static,
     ) -> Result<(), String> {
         let state = app.state::<App>();
+        let id = state.next_job.fetch_add(1, Relaxed);
         let (ctl, prog) = (Arc::new(Control::default()), Arc::new(Progress::default()));
         {
             let mut job = lock(&state.job);
@@ -186,8 +207,9 @@ impl App {
                     JobKind::Remove => Finished::RemoveFailed { message },
                 }
             });
-            *lock(&state.finished) = Some(finished);
-            *lock(&state.job) = None;
+            let mut job = lock(&state.job);
+            *lock(&state.finished) = Some((id, finished));
+            *job = None;
         });
         Ok(())
     }
@@ -210,14 +232,15 @@ fn keep_awake(app: AppHandle, ctl: Arc<Control>, prog: Arc<Progress>) {
 // ---------- 设置 ----------
 
 #[tauri::command(async)]
-pub fn get_settings(app: State<App>) -> Settings {
-    lock(&app.settings).clone()
+pub fn get_settings(app: State<App>) -> Result<Settings, String> {
+    app.settings()
 }
 
 #[tauri::command(async)]
 pub fn save_settings(app: State<App>, settings: Settings) -> Result<(), String> {
     let job = lock(&app.job);
     let mut previous = lock(&app.settings);
+    let previous = previous.as_mut().ok_or("尚未成功读取设置，请重试")?;
     let switched = previous.mode != settings.mode;
     let changed = switched || previous.priority != settings.priority || previous.level != settings.level
         || previous.exclude != settings.exclude || (settings.mode == Mode::Find && previous.roots != settings.roots)
@@ -242,8 +265,10 @@ pub fn check_folder(path: String) -> Result<String, String> {
 }
 
 #[tauri::command(async)]
-pub fn check_folders(paths: Vec<String>) -> Result<Vec<String>, String> {
-    scan::check_roots(Mode::Find, &paths)
+pub fn check_folders(app: State<App>, paths: Vec<String>) -> Result<Vec<String>, String> {
+    let mut exclude = app.settings()?.exclude;
+    exclude.push(own_folder(&app.store.dir));
+    scan::check_roots_excluding(Mode::Find, &paths, &exclude)
 }
 
 #[tauri::command(async)]
@@ -258,15 +283,15 @@ pub fn clear_cache(app: State<App>) -> Result<(), String> {
 
 #[tauri::command(async)]
 pub fn start_scan(handle: AppHandle, app: State<App>) -> Result<(), String> {
-    let settings = lock(&app.settings).clone();
+    let settings = app.settings()?;
     let roots = match settings.mode {
         Mode::Find => settings.roots,
         Mode::Compare => settings.compare.to_vec(),
     };
-    // 先检查一遍，有问题马上告诉用户，不用等任务启动
-    scan::check_roots(settings.mode, &roots)?;
     let mut exclude = settings.exclude;
     exclude.push(own_folder(&app.store.dir));
+    // 先检查一遍，有问题马上告诉用户，不用等任务启动
+    scan::check_roots_excluding(settings.mode, &roots, &exclude)?;
     let request = Request { mode: settings.mode, roots, exclude, images: settings.images, videos: settings.videos, clips: settings.clips, ai: settings.ai, docs: settings.docs, songs: settings.songs, setups: settings.setups };
     App::start(&handle, JobKind::Scan, None, move |app, ctl, prog| match scan::scan(&request, &app.cache, ctl, prog) {
         Ok(mut snapshot) => {
@@ -290,18 +315,21 @@ pub struct Status {
     stopping: bool,
     progress: Option<ProgressView>,
     finished: Option<Finished>,
+    finished_id: Option<u64>,
     result_id: u64,
 }
 
 #[tauri::command(async)]
 pub fn job_status(app: State<App>) -> Status {
     let job = lock(&app.job);
+    let finished = lock(&app.finished);
     Status {
         busy: job.as_ref().map(|j| j.kind),
         paused: job.as_ref().is_some_and(|j| j.ctl.is_paused()),
         stopping: job.as_ref().is_some_and(|j| j.ctl.is_cancelled()),
         progress: job.as_ref().map(|j| j.prog.view()),
-        finished: lock(&app.finished).clone(),
+        finished: finished.as_ref().map(|(_, done)| done.clone()),
+        finished_id: finished.as_ref().map(|(id, _)| *id),
         result_id: app.result_id.load(Relaxed),
     }
 }
@@ -326,8 +354,8 @@ pub fn stop_job(app: State<App>) {
 }
 
 #[tauri::command(async)]
-pub fn dismiss_finished(app: State<App>) {
-    *lock(&app.finished) = None;
+pub fn dismiss_finished(app: State<App>, id: u64) {
+    app.dismiss(id);
 }
 
 // ---------- 结果 ----------
@@ -349,10 +377,11 @@ pub struct ResultView {
 }
 
 #[tauri::command(async)]
-pub fn get_result(app: State<App>) -> Option<ResultView> {
-    let (id, snapshot, prefs) = app.selection()?;
+pub fn get_result(app: State<App>) -> Result<Option<ResultView>, String> {
+    let Some((id, snapshot, prefs)) = app.selection() else { return Ok(None) };
+    let ticks = app.store.ticks(snapshot.mode, snapshot.finished)?;
     let view = build(&snapshot, &prefs);
-    Some(ResultView {
+    Ok(Some(ResultView {
         id,
         mode: snapshot.mode,
         roots: snapshot.roots.clone(),
@@ -366,9 +395,9 @@ pub fn get_result(app: State<App>) -> Option<ResultView> {
             .take(SHOWN_SKIPS)
             .map(|s| Problem { path: s.path.clone(), reason: s.reason.text().into() })
             .collect(),
-        ticks: app.store.ticks(snapshot.mode, snapshot.finished),
+        ticks,
         view,
-    })
+    }))
 }
 
 #[tauri::command(async)]
@@ -468,9 +497,34 @@ pub struct PlanView {
     keys: Vec<u32>,
     last_copies: Vec<u32>,
     keepers: HashMap<u32, u32>,
+    setup_checks: HashMap<u32, SetupFacts>,
+    clip_warnings: HashMap<u32, String>,
     /// 不能处理的总数，清单只给前面一部分
     blocked_count: u64,
     summary: Summary,
+}
+
+/// 方案可能因附加流等条件改用其他保留件。确认时只展示与实际保留件的比较。
+fn plan_checks(snapshot: &Snapshot, category: Category, plan: &Plan) -> (HashMap<u32, SetupFacts>, HashMap<u32, String>) {
+    let mut setup_checks = HashMap::new();
+    let mut clip_warnings = HashMap::new();
+    let content = |key: u32| snapshot.files[key as usize].content as usize;
+    for (&victim, &keeper) in &plan.keepers {
+        let (a, b) = (content(victim), content(keeper));
+        let (current, kept) = (&snapshot.contents[a], &snapshot.contents[b]);
+        if category == Category::Setups {
+            if let Some((s, k)) = current.setup.as_ref().zip(kept.setup.as_ref()) {
+                setup_checks.insert(victim, setup_facts(s, k, a == b));
+            }
+        } else if category == Category::Clips {
+            let warning = match current.media.as_ref().zip(kept.media.as_ref()) {
+                Some((m, k)) => clip_warning(m, k),
+                None => Some("未核对音轨和字幕，请检查两份原件".into()),
+            };
+            if let Some(warning) = warning { clip_warnings.insert(victim, warning); }
+        }
+    }
+    (setup_checks, clip_warnings)
 }
 
 /// 只算清楚会动哪些、有什么问题，不动任何文件。界面拿它给用户确认
@@ -498,8 +552,9 @@ pub fn plan_remove(app: State<App>, category: Category, keys: Vec<u32>, action: 
     let keys = plan.keys();
     let last_copies = plan.last_copies(&snapshot);
     let keepers = plan.keepers.clone();
+    let (setup_checks, clip_warnings) = plan_checks(&snapshot, category, &plan);
     *lock(&app.plan) = Some((token, result_id, snapshot, plan));
-    Ok(PlanView { token, keys, last_copies, keepers, blocked_count, summary })
+    Ok(PlanView { token, keys, last_copies, keepers, setup_checks, clip_warnings, blocked_count, summary })
 }
 
 /// 执行用户刚刚确认过的那份方案；方案只能用一次
@@ -548,6 +603,37 @@ pub fn open_log(app: State<App>) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn setup_warning_uses_the_keeper_with_the_matching_stream() {
+        use std::io::Write;
+        // 系统临时文件夹通常位于 AppData，扫描器按规则不在其中识别安装包。
+        let dir = Path::new(&std::env::var_os("USERPROFILE").unwrap()).join(format!("chachong-plan-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for n in 1..=3 {
+            let path = dir.join(format!("package-1.{n}.apk"));
+            let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+            zip.start_file("AndroidManifest.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            write!(zip, r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.sensor.tool" android:versionCode="10{n}" android:versionName="1.{n}"/>"#).unwrap();
+            zip.finish().unwrap();
+            if n <= 2 { fs::write(format!("{}:marker", path.display()), "marker").unwrap(); }
+        }
+        let request = Request {
+            mode: Mode::Find, roots: vec![dir.to_string_lossy().into_owned()], exclude: vec![],
+            images: false, videos: false, docs: false, clips: false, songs: false, ai: false, setups: true,
+        };
+        let cache = Cache::open(Path::new(":memory:")).unwrap();
+        let snap = scan::scan(&request, &cache, &Control::default(), &Progress::default()).unwrap();
+        let groups = build(&snap, &Prefs::default()).setups;
+        let mid = groups[0].items.iter().find(|i| i.name.contains("1.2")).unwrap();
+        assert_eq!(mid.setup.as_ref().unwrap().age, crate::view::Age::Older);
+        let plan = remove::plan_similar(&snap, &groups, &[mid.key], Action::Delete);
+        assert!(snap.file_path(plan.keepers[&mid.key]).ends_with("1.1.apk"));
+        let (checks, _) = plan_checks(&snap, Category::Setups, &plan);
+        assert_eq!(checks[&mid.key].age, crate::view::Age::Newer);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn result_ids_bind_the_selection_to_the_displayed_snapshot() {
@@ -564,7 +650,7 @@ mod tests {
             fs::write(data.join(name), b"test").unwrap();
         }
         let scan = || scan::scan(&request, &app.cache, &Control::default(), &Progress::default()).unwrap();
-        lock(&app.settings).roots = request.roots.clone();
+        *lock(&app.settings) = Some(Settings { roots: request.roots.clone(), ..Default::default() });
         app.set_snapshot(scan()).unwrap();
         let (old, snapshot, _) = app.selection().unwrap();
         let plan = remove::plan(&snapshot, &[1], Action::Delete);
@@ -576,19 +662,28 @@ mod tests {
         let (latest, current, _) = app.selection().unwrap();
         assert_eq!(current.files[1].name, "c.dat");
         assert!(app.require_result(latest).is_ok());
-        lock(&app.settings).roots.clear();
+        lock(&app.settings).as_mut().unwrap().roots.clear();
         assert!(app.selection().is_none() && app.require_result(latest).is_err());
-        lock(&app.settings).roots = request.roots.clone();
-        lock(&app.settings).exclude = request.roots.clone();
+        lock(&app.settings).as_mut().unwrap().roots = request.roots.clone();
+        lock(&app.settings).as_mut().unwrap().exclude = request.roots.clone();
         let rejected = Request { exclude: request.roots.clone(), ..request };
         assert!(scan::scan(&rejected, &app.cache, &Control::default(), &Progress::default()).is_err());
         assert!(app.selection().is_none() && app.require_result(latest).is_err());
-        app.store.save_settings(&lock(&app.settings)).unwrap();
+        app.store.save_settings(&app.settings().unwrap()).unwrap();
         app.invalidate();
         assert!(app.require_result(latest).is_err());
         drop(app);
+        let hold = fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("store/settings.json")).unwrap();
         let reopened = App::new(Store::new(dir.join("store")).unwrap()).unwrap();
+        assert!(reopened.settings().is_err() && lock(&reopened.settings).is_none());
+        drop(hold);
+        assert_eq!(reopened.settings().unwrap().exclude, rejected.exclude);
         assert!(reopened.selection().is_none() && reopened.current().is_err());
+        *lock(&reopened.finished) = Some((3, Finished::ScanStopped));
+        reopened.dismiss(2);
+        assert_eq!(lock(&reopened.finished).as_ref().unwrap().0, 3);
+        reopened.dismiss(3);
+        assert!(lock(&reopened.finished).is_none());
         drop(reopened);
         fs::remove_dir_all(dir).unwrap();
     }

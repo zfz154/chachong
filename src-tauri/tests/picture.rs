@@ -18,6 +18,53 @@ fn encode(container: &windows::core::GUID) -> windows::core::Result<Vec<u8>> {
 }
 
 #[test]
+fn jpeg_density_and_extra_view_are_not_disposable_pixel_copies() {
+    for multi in [true, false] {
+        let lab = Lab::new("photo-details");
+        let mut bytes = jpg(4, 480, 360);
+        assert_eq!(&bytes[6..11], b"JFIF\0");
+        for n in [0, 1] {
+            if multi {
+                // 模拟 JPEG APP2 的 MPF 头。解码器能显示主图，没核对的视图仍需提示。
+                let mut data = vec![0xff, 0xd8, 0xff, 0xe2, 0, 7, b'M', b'P', b'F', 0, n];
+                data.extend_from_slice(&bytes[2..]);
+                lab.write(&format!("view{n}.jpg"), &data);
+            } else {
+                let dpi = if n == 0 { 96u16 } else { 300 };
+                bytes[13] = 1;
+                bytes[14..16].copy_from_slice(&dpi.to_be_bytes());
+                bytes[16..18].copy_from_slice(&dpi.to_be_bytes());
+                lab.write(&format!("print{n}.jpg"), &bytes);
+            }
+        }
+        let v = view(&lab.scan(&["."]));
+        assert_eq!(v.images.len(), 1);
+        let items = &v.images[0].items;
+        assert!(items.iter().all(|i| !i.tick));
+        assert!(items[1].media_warning.as_deref().unwrap().contains(if multi { "多视图" } else { "DPI" }));
+    }
+}
+
+#[test]
+fn png_exif_orientation_applies_to_the_preview_and_the_scan() {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    let lab = Lab::new("png-direction");
+    let img = image::RgbImage::from_raw(480, 360, scene(15, 480, 360, 0.0)).unwrap();
+    img.save(lab.path("a.png")).unwrap();
+    let mut bytes = Vec::new();
+    let mut enc = PngEncoder::new(&mut bytes);
+    // 小端 TIFF，方向标签 274，值 3。
+    enc.set_exif_metadata(b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x03\0\0\0\0\0\0\0".to_vec()).unwrap();
+    enc.write_image(&image::imageops::rotate180(&img), 480, 360, ExtendedColorType::Rgb8).unwrap();
+    lab.write("b.png", &bytes);
+    let show = |file| picture::load(&lab.path(file), 480).unwrap().pixels;
+    assert_eq!(show("a.png"), show("b.png"));
+    let v = view(&lab.scan(&["."]));
+    assert_eq!(v.images.len(), 1);
+    assert!(v.images[0].items.iter().all(|i| !i.tick));
+}
+
+#[test]
 fn png_animation_uses_later_frames_too() {
     use std::process::Command;
     let lab = Lab::new("apng");

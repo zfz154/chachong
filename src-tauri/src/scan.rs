@@ -35,6 +35,7 @@ pub const SAME_TIME: u64 = 2 * 10_000_000;
 const ATTR_OFFLINE: u32 = 0x1000;
 const ATTR_RECALL_ON_OPEN: u32 = 0x4_0000;
 const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+pub(crate) const GUARDED_ATTRIBUTES: u32 = 0x1 | 0x2 | 0x4; // 只读、隐藏、系统
 
 pub struct Request {
     pub mode: Mode,
@@ -71,8 +72,17 @@ impl From<Cancelled> for Failure {
 
 /// 检查并整理要扫的文件夹：去掉重复的和被别的包含的
 pub fn check_roots(mode: Mode, roots: &[String]) -> Result<Vec<String>, String> {
+    check_roots_excluding(mode, roots, &[])
+}
+
+pub fn check_roots_excluding(mode: Mode, roots: &[String], exclude: &[String]) -> Result<Vec<String>, String> {
+    select_roots(mode, roots, &exclusion_rules(roots, exclude)).map(|(paths, _)| paths)
+}
+
+fn select_roots(mode: Mode, roots: &[String], rules: &Exclusions) -> Result<(Vec<String>, u64), String> {
     let mut list = Vec::new();
     let mut actual = Vec::new();
+    let mut skipped = 0;
     let system = Exclusions::new([]);
     for input in roots {
         let root = winfs::normalize(input)?;
@@ -86,8 +96,16 @@ pub fn check_roots(mode: Mode, roots: &[String]) -> Result<Vec<String>, String> 
         if system.skips_root(&root) || system.skips_root(&resolved) {
             return Err(format!("这是回收站或系统保留目录，不扫描：{root}"));
         }
+        // 已排除的联接不能代表另一个有效起点。先排除，再合并重叠路径。
+        if rules.skips_root(&root) || rules.skips_root(&resolved) {
+            skipped += 1;
+            continue;
+        }
         actual.push(resolved);
         list.push(root);
+    }
+    if skipped != 0 && (mode == Mode::Compare || list.is_empty()) {
+        return Err("选中的文件夹已被排除，请检查设置里的“不扫描的文件夹”".into());
     }
     if mode == Mode::Compare {
         let [a, b] = list.as_slice() else {
@@ -100,7 +118,7 @@ pub fn check_roots(mode: Mode, roots: &[String]) -> Result<Vec<String>, String> 
         if is_inside(a, b) || is_inside(b, a) || is_inside(&actual[0], &actual[1]) || is_inside(&actual[1], &actual[0]) {
             return Err("一个文件夹在另一个里面，没法对比".into());
         }
-        return Ok(list);
+        return Ok((list, skipped));
     }
     let mut kept: Vec<String> = Vec::new();
     let identities: Vec<_> = list.iter().map(|r| winfs::folder_identity(r)).collect();
@@ -116,7 +134,7 @@ pub fn check_roots(mode: Mode, roots: &[String]) -> Result<Vec<String>, String> 
     if kept.is_empty() {
         return Err("先添加要查的文件夹".into());
     }
-    Ok(kept)
+    Ok((kept, skipped))
 }
 
 // ---------- 清点 ----------
@@ -127,11 +145,12 @@ struct RawFile {
     size: u64,
     mtime: u64,
     ctime: u64,
+    attributes: u32,
 }
 
 #[derive(Default)]
 struct Listing {
-    files: Vec<(String, u64, u64, u64)>,
+    files: Vec<(String, u64, u64, u64, u32)>,
     folders: Vec<String>,
     skips: Vec<Skip>,
     program: bool,
@@ -194,7 +213,8 @@ fn list_dir(path: &str, rules: &Exclusions) -> Listing {
                 // 读它会触发下载，所以不碰
                 fail(&mut out, join(path, name), Reason::OnlineOnly, false);
             } else {
-                out.files.push((name.to_string(), meta.file_size(), meta.last_write_time(), meta.creation_time()));
+                out.files.push((name.to_string(), meta.file_size(), meta.last_write_time(), meta.creation_time(),
+                    meta.file_attributes() & GUARDED_ATTRIBUTES));
             }
         }
     }
@@ -281,10 +301,10 @@ fn walk(roots: &[String], actual: &[String], volumes: &[Volume], rules: &Exclusi
                 else { side.files += 1; side.unchecked += 1; }
             }
             add_skips(&mut tree.skips, &mut tree.stats, listing.skips);
-            for (name, size, mtime, ctime) in listing.files {
+            for (name, size, mtime, ctime, attributes) in listing.files {
                 tree.stats.files += 1;
                 tree.stats.bytes += size;
-                tree.files.push(RawFile { dir: id, name, size, mtime, ctime });
+                tree.files.push(RawFile { dir: id, name, size, mtime, ctime, attributes });
             }
             for name in listing.folders {
                 let child = tree.dirs.len() as u32;
@@ -464,11 +484,11 @@ fn drop_false_identities(candidates: &[Candidate], known: &mut [Option<Known>]) 
     }
 }
 
-pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) -> Result<Snapshot, Failure> {
-    let mut excluded = request.exclude.clone();
-    excluded.extend(request.exclude.iter().filter_map(|p| winfs::resolved(p).ok()));
+fn exclusion_rules(roots: &[String], exclude: &[String]) -> Exclusions {
+    let mut excluded = exclude.to_vec();
+    excluded.extend(exclude.iter().filter_map(|p| winfs::resolved(p).ok()));
     // 既检查排除目录的真实位置，也要能在别名起点下面按相对位置跳过它。
-    for path in &request.roots {
+    for path in roots {
         let Ok(base) = winfs::resolved(path) else { continue };
         let aliases: Vec<_> = excluded.iter().filter(|e| is_inside(e, &base)).filter_map(|e| {
             let tail = std::path::Path::new(e).components().skip(std::path::Path::new(&base).components().count());
@@ -476,21 +496,20 @@ pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) ->
         }).collect();
         excluded.extend(aliases);
     }
-    let rules = Exclusions::new(excluded);
-    let mut roots = check_roots(request.mode, &request.roots).map_err(Failure::Message)?;
+    Exclusions::new(excluded)
+}
+
+pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) -> Result<Snapshot, Failure> {
+    let rules = exclusion_rules(&request.roots, &request.exclude);
+    let (roots, skipped) = select_roots(request.mode, &request.roots, &rules).map_err(Failure::Message)?;
     let compare = request.mode == Mode::Compare;
-    let original = roots.len();
-    roots.retain(|r| !rules.skips_root(r) && winfs::resolved(r).is_ok_and(|p| !rules.skips_root(&p)));
-    if roots.is_empty() || (compare && roots.len() != 2) {
-        return Err(Failure::Message("选中的文件夹已被排除，请检查设置里的“不扫描的文件夹”".into()));
-    }
     let actual_roots = roots.iter().map(|r| winfs::resolved(r).map_err(|_| Failure::Message(format!("找不到实际目录：{r}"))))
         .collect::<Result<Vec<_>, _>>()?;
     let volumes: Vec<Volume> = roots.iter().map(|r| winfs::volume_of(r)).collect();
 
     prog.start(Phase::Listing, 0, 0);
     let mut tree = walk(&roots, &actual_roots, &volumes, &rules, ctl, prog)?;
-    tree.stats.excluded += (original - roots.len()) as u64;
+    tree.stats.excluded += skipped;
 
     // 大小独一无二的文件不可能有重复；对比时还要求两边都有这个大小
     let mut sizes: HashMap<u64, (u32, u8)> = HashMap::new();
@@ -558,7 +577,8 @@ pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) ->
 
     let worth_it = |group: &[usize], known: &[Option<Known>]| {
         let sides = group.iter().fold(0u8, |s, &i| s | 1 << candidates[i].root.min(1));
-        spans(sides) && independent_copies(group, known) > 1
+        // 只有同一文件的两条路径也要计入跨侧主内容匹配，但不生成可删组。
+        spans(sides) && (compare || independent_copies(group, known) > 1)
     };
 
     // 第二轮：抽样一致的大文件，从头到尾读完
@@ -831,7 +851,7 @@ fn find_similar(
             tree.stats.no_ai = true;
         } else {
             *tree.stats.ai.get_or_insert(0) += found.seen.iter().zip(&members)
-                .filter(|(seen, _)| seen.as_ref().and_then(|s| s.media.as_ref()).is_some_and(|m| m.frames <= 1))
+                .filter(|(seen, _)| seen.as_ref().and_then(|s| s.media.as_ref()).is_some_and(|m| !m.unverified_frames))
                 .map(|(_, group)| group.len() as u64).sum::<u64>();
         }
     }
@@ -950,6 +970,7 @@ fn assemble(request: &Request, roots: Vec<String>, actual_roots: Vec<String>, mu
             name: file.name,
             mtime: file.mtime,
             ctime: file.ctime,
+            attributes: file.attributes,
             content: content_of[i],
             links: links.max(1),
             phys,
@@ -975,6 +996,9 @@ fn assemble(request: &Request, roots: Vec<String>, actual_roots: Vec<String>, mu
         songs: links.songs,
         setups: links.setups,
         skips: tree.skips,
+        base_unchecked: tree.stats.sides.map(|side| side.unchecked),
+        unread_sizes: tree.unread_sizes,
+        incomplete_listing: tree.incomplete_listing,
         stats: tree.stats,
         finished: chrono::Utc::now().timestamp_millis(),
     })

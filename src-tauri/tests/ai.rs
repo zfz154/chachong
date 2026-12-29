@@ -110,6 +110,34 @@ fn it_refuses_to_start_unless_reporting_is_switched_off() {
 }
 
 #[test]
+fn rotated_animation_requires_a_match_on_every_frame() {
+    let lab = Lab::new("turn-animation");
+    for (name, filter) in [
+        ("original", "null"),
+        ("turned", "hflip,vflip"),
+        ("different", "hflip,vflip,drawbox=color=blue:t=fill:enable='gte(n,1)'"),
+    ] {
+        let target = lab.path(&format!("{name}.png"));
+        assert!(Command::new(video::tool().unwrap())
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=192x128:rate=2:duration=1",
+                "-vf", filter, "-threads", "1", "-f", "apng", &target])
+            .status().unwrap().success());
+    }
+    let cache = memory();
+    for _ in 0..2 {
+        let snap = look(&lab, &cache);
+        assert!(snap.skips.is_empty() && !snap.stats.no_ai);
+        assert_eq!(snap.stats.ai, Some(3));
+        let v = build(&snap, &Prefs { level: Level::Strict, ..Default::default() });
+        assert_eq!(v.ai.len(), 1);
+        let items = &v.ai[0].items;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| !i.tick && i.name != "different.png"));
+        assert!(items[1].ai.unwrap().turned);
+    }
+}
+
+#[test]
 fn changed_pictures_are_found_and_described() {
     let lab = Lab::new("ai-images");
     let picture = |seed: u64, w: usize, h: usize| -> Pixels { (scene(seed, w as u32, h as u32, 0.0), w, h) };

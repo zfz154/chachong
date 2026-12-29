@@ -22,8 +22,10 @@ pub const FLAG_MAYBE_SAME: u32 = 64;
 pub const FLAG_RUNS: u32 = 128;
 pub const FLAG_STREAM: u32 = 256;
 pub const FLAG_FORMAT: u32 = 512;
+pub const FLAG_ATTRIBUTES: u32 = 1024;
 /// 有这些标记的不自动勾选
-const NOT_AUTOMATIC: u32 = FLAG_PROGRAM | FLAG_PROJECT | FLAG_APP_DATA | FLAG_HARD_LINK | FLAG_MAYBE_SAME | FLAG_RUNS | FLAG_STREAM | FLAG_FORMAT;
+const NOT_AUTOMATIC: u32 = FLAG_PROGRAM | FLAG_PROJECT | FLAG_APP_DATA | FLAG_HARD_LINK | FLAG_MAYBE_SAME
+    | FLAG_RUNS | FLAG_STREAM | FLAG_FORMAT | FLAG_ATTRIBUTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -404,6 +406,9 @@ impl Builder<'_> {
         if file.links > 1 {
             flags |= FLAG_HARD_LINK;
         }
+        if file.attributes != 0 {
+            flags |= FLAG_ATTRIBUTES;
+        }
         if file.ea != EaState::Empty || file.streams.as_ref().is_none_or(|names| !names.is_empty()) {
             flags |= FLAG_STREAM;
         }
@@ -462,8 +467,9 @@ impl Builder<'_> {
         let full: Vec<String> = items.iter().map(|i| join(&self.paths[i.dir as usize], &i.name)).collect();
         let free: Vec<usize> = (0..items.len()).filter(|&i| items[i].flags & NOT_AUTOMATIC == 0).collect();
         if self.snap.mode == Mode::Compare {
+            let ordinary = items.iter().any(|i| i.side == 0 && i.flags & (FLAG_ATTRIBUTES | FLAG_APP_DATA) == 0);
             for &i in &free {
-                items[i].tick = items[i].side == 1;
+                items[i].tick = ordinary && items[i].side == 1;
             }
             for item in items.iter_mut() {
                 item.keep = item.side == 0;
@@ -534,7 +540,9 @@ pub(crate) fn media_warning(current: &Media, kept: &Media, different: u8, same_p
         let mut notes = Vec::new();
         if current.cover || kept.cover { notes.push("包含独立封面，请连同动画核对".into()); }
         if current.motion || kept.motion { notes.push("动态照片内嵌视频未核实".into()); }
-        if current.annotation != kept.annotation { notes.push("拍摄信息、图片说明或其他元数据不同".into()); }
+        if current.unverified_frames || kept.unverified_frames { notes.push("多视图或动画未完整解码，其他画面和停留时间未核实".into()); }
+        if current.annotation != kept.annotation { notes.push("拍摄信息、图片说明、作者或其他元数据不同".into()); }
+        if current.resolution != kept.resolution { notes.push("打印分辨率（DPI）或单位不同，原始打印尺寸可能不同".into()); }
         if current.frame_ms != kept.frame_ms { notes.push("各帧停留时间不同".into()); }
         if current.loops != kept.loops { notes.push("动画循环次数不同".into()); }
         if current.frames > 1 || kept.frames > 1 {
@@ -588,6 +596,9 @@ pub(crate) fn media_warning(current: &Media, kept: &Media, different: u8, same_p
             .map(|i| format!("{:.2}", (i as f32 + 0.5) * shorter / crate::look::MOMENTS as f32))
             .collect::<Vec<_>>().join("、");
         notes.push(format!("约 {times} 秒处画面差异、显示时刻不同或无法比对"));
+    }
+    if different != 0 && (current.width, current.height) != (kept.width, kept.height) {
+        notes.push("分辨率不同，请放大核对文字、金额和局部标记".into());
     }
     (!notes.is_empty()).then(|| notes.join("，"))
 }
@@ -790,6 +801,23 @@ fn similar_groups(b: &mut Builder, by_content: &[Vec<u32>], kind: Kind, ai: bool
     groups
 }
 
+/// 截取片段时整轨摘要不能证明所选时间段内的轨道一致。
+pub(crate) fn clip_warning(current: &Media, kept: &Media) -> Option<String> {
+    let mut notes = Vec::new();
+    if current.audio.len().max(kept.audio.len()) > 1 || current.audio != kept.audio {
+        notes.push(format!("音轨分别为 {} 和 {} 条，仅用第一条定位，其他音轨及语言未核实",
+            current.audio.len(), kept.audio.len()));
+    }
+    if !current.subtitles.is_empty() || !kept.subtitles.is_empty() {
+        notes.push(format!("字幕分别为 {} 和 {} 条，内容未核实", current.subtitles.len(), kept.subtitles.len()));
+    }
+    if current.video_tracks.max(kept.video_tracks) > 1 || current.attachments || kept.attachments
+        || current.chapters || kept.chapters {
+        notes.push("额外画面、附件或章节未核实".into());
+    }
+    (!notes.is_empty()).then(|| notes.join("，"))
+}
+
 /// 视频片段：每段短的归到一段比它长、直接比中过的名下。都不自动勾选
 fn clip_groups(b: &mut Builder, by_content: &[Vec<u32>]) -> Vec<Group> {
     let snap = b.snap;
@@ -872,6 +900,7 @@ fn clip_groups(b: &mut Builder, by_content: &[Vec<u32>]) -> Vec<Group> {
             for &f in by_content[c.a as usize].iter().filter(|&&f| seen.insert(snap.files[f as usize].phys)) {
                 let mut item = b.item(f);
                 item.score = Some(c.score);
+                item.media_warning = clip_warning(media(c.a).unwrap(), media(long).unwrap());
                 item.clip = Some(ClipFacts { parts: c.parts.clone(), missing: missing(c, seconds(c.a)), sharper: sharp(c.a) > sharp(long) });
                 items.push(item);
             }
@@ -880,6 +909,7 @@ fn clip_groups(b: &mut Builder, by_content: &[Vec<u32>]) -> Vec<Group> {
                 for &f in by_content[extra.a as usize].iter().filter(|&&f| seen.insert(snap.files[f as usize].phys)) {
                     let mut item = b.item(f);
                     item.score = Some(extra.score);
+                    item.media_warning = clip_warning(media(extra.a).unwrap(), media(extra.b).unwrap());
                     item.clip = Some(ClipFacts { parts: extra.parts.clone(), missing: missing(extra, seconds(extra.a)), sharper: sharp(extra.a) > sharp(extra.b) });
                     related.push(Related { via: items[via].key, item, score: extra.score });
                 }
@@ -1144,9 +1174,18 @@ pub fn build(snap: &Snapshot, prefs: &Prefs) -> View {
         }
         // 同一份数据的几个名字只列一个
         let mut seen = HashSet::new();
-        let real: Vec<u32> = files.iter().copied().filter(|&f| seen.insert(snap.files[f as usize].phys)).collect();
-        if real.len() < 2 || !spans(snap, real.iter().map(|&f| snap.dirs[snap.files[f as usize].dir as usize].root)) {
+        let mut real: Vec<u32> = files.iter().copied().filter(|&f| seen.insert(snap.files[f as usize].phys)).collect();
+        let root = |f: u32| snap.dirs[snap.files[f as usize].dir as usize].root;
+        if real.len() < 2 || !spans(snap, files.iter().copied().map(root)) {
             continue;
+        }
+        // 同一文件跨侧有硬链接时，避免所有代表路径都来自一侧。
+        if !spans(snap, real.iter().copied().map(root)) {
+            if let Some(&other) = files.iter().find(|&&k| root(k) != root(real[0])) {
+                if let Some(slot) = real.iter_mut().find(|k| snap.files[**k as usize].phys == snap.files[other as usize].phys) {
+                    *slot = other;
+                }
+            }
         }
         let mut items = Vec::new();
         let mut times = Vec::new();
@@ -1160,7 +1199,8 @@ pub fn build(snap: &Snapshot, prefs: &Prefs) -> View {
         b.mark_maybe_same(&mut items, &roots);
         let why = b.suggest(&mut items, &times);
         // 有硬链接的删了也不腾空间，不计入
-        let single = items.iter().filter(|i| i.flags & FLAG_HARD_LINK == 0).count();
+        let single = items.iter().filter(|i| i.flags & FLAG_HARD_LINK == 0
+            && (snap.mode == Mode::Find || i.side == 1)).count();
         let extra = single.min(items.len() - 1);
         groups.push(Group { related: vec![], size: content.size, items, saving: content.size * extra as u64, why, direct: HashSet::new() });
     }

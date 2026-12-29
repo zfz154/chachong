@@ -67,7 +67,9 @@ export interface Filter {
 export const NO_FILTER: Filter = { category: "files", text: "", kind: "all", minSize: 0, sort: "saving" };
 
 export function visibleGroups(result: Result, f: Filter): Group[] {
-  const words = pathCase(f.text).split(/\s+/).filter(Boolean);
+  // 单个空格分隔关键词。连续空格是文件名的一部分，整段按原样查找。
+  const query = pathCase(f.text);
+  const words = query.includes("  ") ? [query] : query.split(/\s+/).filter(Boolean);
   const dirs = words.length ? result.dirs.map(pathCase) : [];
   if (f.category === "skips") return [];
   const kind = f.category === "files" ? f.kind : "all";
@@ -313,7 +315,7 @@ export function losingClips(groups: Group[], ticks: Ticks): number {
   for (const group of groups) {
     const kept = !ticks.has(group.items[0].key);
     for (const item of group.items) {
-      if (ticks.has(item.key) && !(kept && item.clip && item.clip.missing === 0 && !item.clip.sharper)) n += 1;
+      if (ticks.has(item.key) && !(kept && item.clip && item.clip.missing === 0 && !item.clip.sharper && !item.media_warning)) n += 1;
     }
   }
   return n;
@@ -373,23 +375,28 @@ export function setupNotes(setup: NonNullable<Item["setup"]>): Note[] {
 }
 
 /** 勾了要删的里，有几个删了可惜：要留的那份也要删，或者它自己有保留的没有的东西 */
-function losingNoted(groups: Group[], ticks: Ticks, notes: (item: Item) => Note[] | undefined): number {
+function losingNoted(groups: Group[], ticks: Ticks, notes: (item: Item) => Note[] | undefined, keepers?: Plan["keepers"]): number {
   let n = 0;
   for (const group of groups) {
     const kept = !ticks.has(group.items[0].key);
     for (const item of group.items) {
-      if (ticks.has(item.key) && !(kept && notes(item)?.every((note) => !note.lost))) n += 1;
+      if (!ticks.has(item.key)) continue;
+      if (!kept || (keepers && keepers[item.key] !== group.items[0].key) || !notes(item)?.every((note) => !note.lost)) n += 1;
     }
   }
   return n;
 }
 
 /** 这次要删的里有几个可能丢内容 */
-export function losing(tab: Tab, groups: Group[], ticks: Ticks, keepers?: Plan["keepers"]): number {
+export function losing(tab: Tab, groups: Group[], ticks: Ticks, keepers?: Plan["keepers"], items?: PlannedItem[]): number {
   if (tab === "docs") return losingText(groups, ticks, keepers);
+  if (tab === "clips" && items) {
+    return items.filter((i) => !i.keeper?.keep || !i.clip || i.clip.missing > 0 || i.clip.sharper || i.media_warning).length;
+  }
   if (tab === "clips") return losingClips(groups, ticks);
   if (tab === "songs") return losingNoted(groups, ticks, (i) => i.song && songNotes(i.song));
-  if (tab === "setups") return losingNoted(groups, ticks, (i) => i.setup && setupNotes(i.setup));
+  if (tab === "setups" && items) return items.filter((i) => !i.setup || setupNotes(i.setup).some((n) => n.lost)).length;
+  if (tab === "setups") return losingNoted(groups, ticks, (i) => i.setup && setupNotes(i.setup), keepers);
   return tab === "ai" ? losingAi(groups, ticks) : 0;
 }
 
@@ -422,7 +429,7 @@ export function tally(groups: Group[], ticks: Ticks): Tally {
 export type PlannedItem = Item & { keeper?: Item };
 
 /** 只展示后端批准的路径和实际保留对象。警告信息原本是相对默认保留文件的。 */
-export function plannedItems(groups: Group[], keys: Ticks, keepers: Plan["keepers"]): PlannedItem[] {
+export function plannedItems(groups: Group[], keys: Ticks, keepers: Plan["keepers"], checks?: Pick<Plan, "setup_checks" | "clip_warnings">): PlannedItem[] {
   const items: PlannedItem[] = [];
   for (const group of groups) {
     let byKey: Map<number, Item> | undefined;
@@ -441,7 +448,10 @@ export function plannedItems(groups: Group[], keys: Ticks, keepers: Plan["keeper
       if (!item.keep && !keeper.keep && (warningOf(item) || warningOf(keeper))) {
         warning = "已改选保留文件，请重新核对两份内容及轨道差异";
       }
-      items.push({ ...item, keeper, media_warning: warning });
+      if ((item.clip || keeper.clip) && checks?.clip_warnings) warning = checks.clip_warnings[item.key];
+      // 安装包的列表标记只针对默认保留件。拿不到当前核对信息就按未知处理。
+      const setup = item.setup && (checks?.setup_checks?.[item.key] ?? { ...item.setup, age: "unknown" as const, major: false, renamed: false });
+      items.push({ ...item, keeper, setup, media_warning: warning });
     }
   }
   return items;

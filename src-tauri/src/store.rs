@@ -1,7 +1,7 @@
 //! 存盘：设置、上次的结果、勾选状态。都先写到旁边再换名，断电也不会留下半个文件。
 
 use std::fs;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -106,21 +106,19 @@ impl Store {
         write().map_err(|e| format!("保存 {} 失败：{e}", path.display()))
     }
 
-    fn load<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
-        let path = self.dir.join(name);
-        let file = fs::File::open(&path).ok()?;
-        match serde_json::from_reader(BufReader::new(file)) {
-            Ok(value) => Some(value),
-            Err(_) => {
-                // 读不懂的留个底，免得被新文件盖掉
-                let _ = fs::rename(&path, self.dir.join(format!("{name}.bad")));
-                None
-            }
-        }
+    /// 只有不存在才表示还没存过。占用、权限错误和损坏都保留原件，供用户重试。
+    fn load<T: DeserializeOwned>(&self, name: &str) -> io::Result<Option<T>> {
+        let file = match fs::File::open(self.dir.join(name)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(Some(serde_json::from_reader(BufReader::new(file))?))
     }
 
-    pub fn settings(&self) -> Settings {
-        self.load("settings.json").unwrap_or_default()
+    pub fn settings(&self) -> Result<Settings, String> {
+        let name = "settings.json";
+        Ok(self.load(name).map_err(|e| format!("读取设置失败（{}）：{e}", self.dir.join(name).display()))?.unwrap_or_default())
     }
 
     pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
@@ -129,15 +127,27 @@ impl Store {
 
     /// 查重和对比的结果各存各的，来回切换不会互相冲掉
     pub fn snapshot(&self, mode: Mode) -> Option<Snapshot> {
-        self.load::<Snapshot>(&file_name("result", mode)).filter(|s| s.version == SNAPSHOT_VERSION && s.mode == mode)
+        let name = file_name("result", mode);
+        match self.load::<Snapshot>(&name) {
+            Ok(s) => s.filter(|s| s.version == SNAPSHOT_VERSION && s.mode == mode),
+            Err(e) => {
+                // 损坏的旧结果仍可重新扫描。临时读不到时不要移动原件。
+                if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
+                    let _ = fs::rename(self.dir.join(&name), self.dir.join(format!("{name}.bad")));
+                }
+                None
+            }
+        }
     }
 
     pub fn save_snapshot(&self, snapshot: &Snapshot) -> Result<(), String> {
         self.save(&file_name("result", snapshot.mode), snapshot)
     }
 
-    pub fn ticks(&self, mode: Mode, finished: i64) -> Option<Ticks> {
-        self.load::<Ticks>(&file_name("ticks", mode)).filter(|t| t.finished == finished)
+    pub fn ticks(&self, mode: Mode, finished: i64) -> Result<Option<Ticks>, String> {
+        let name = file_name("ticks", mode);
+        let saved = self.load::<Ticks>(&name).map_err(|e| format!("读取勾选失败（{}）：{e}", self.dir.join(name).display()))?;
+        Ok(saved.filter(|t| t.finished == finished))
     }
 
     pub fn save_ticks(&self, mode: Mode, ticks: &Ticks) -> Result<(), String> {

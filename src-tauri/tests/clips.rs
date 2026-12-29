@@ -108,6 +108,27 @@ fn delete(snap: &mut Snapshot, v: &View, keys: &[u32]) -> Outcome {
 }
 
 #[test]
+fn extra_audio_and_subtitle_tails_do_not_extend_the_picture() {
+    let lab = Lab::new("extra-tracks");
+    film(&lab, "original.mp4", 120, 23, Some(121));
+    let sub = lab.write("after.srt", b"1\n00:00:14,000 --> 00:00:18,000\nCREDITS\n");
+    ffmpeg(&["-ss", "4", "-t", "12", "-i", &lab.path("original.mp4"), "-f", "lavfi",
+        "-i", "anullsrc=r=8000:cl=mono:d=25", "-i", &sub,
+        "-map", "0:v", "-map", "0:a", "-map", "1:a", "-map", "2:s",
+        "-c:v", "ffv1", "-c:a", "pcm_s16le", "-c:s", "srt", "-threads", "1", &lab.path("part.mkv")]);
+    let cache = memory();
+    for _ in 0..2 {
+        let snap = lab.try_scan(Mode::Find, &["."], &cache).unwrap();
+        let v = view(&snap);
+        assert!(snap.skips.is_empty(), "{:?}", snap.skips);
+        let part = item(&v, "part.mkv");
+        assert!(!part.tick && (part.media.as_ref().unwrap().seconds - 12.).abs() < 0.1);
+        let warning = part.media_warning.as_deref().unwrap();
+        assert!(warning.contains("音轨") && warning.contains("字幕"));
+    }
+}
+
+#[test]
 fn clips_are_found_with_their_place_and_nothing_else() {
     let lab = Lab::new("clips");
     std::thread::scope(|s| {

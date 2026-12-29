@@ -1,8 +1,8 @@
 // 删除的三步：确认 → 进行中 → 结果
 import { useState } from "react";
-import { stopJob, type Action, type Finished, type Plan, type Problem, type Result, type Status, type Tab } from "../lib/api.ts";
+import { FLAG, stopJob, type Action, type Finished, type Plan, type Problem, type Result, type Status, type Tab } from "../lib/api.ts";
 import { count, duration, fullPath, size } from "../lib/format.ts";
-import type { PlannedItem } from "../lib/results.ts";
+import { setupNotes, type PlannedItem } from "../lib/results.ts";
 import { Bar, fraction, useRemaining } from "./ScanPanel.tsx";
 import { Dialog } from "./ui.tsx";
 
@@ -24,6 +24,16 @@ function Problems({ list, total }: { list: Problem[]; total: number }) {
   );
 }
 
+function PlannedPath({ path, keep = false }: { path: string; keep?: boolean }) {
+  const spaces = path.match(/ {2,}/g);
+  return (
+    <>
+      <span className="where"><b className={keep ? "own" : undefined}>{keep ? "保留 " : "处理 "}</b>{path}</span>
+      {spaces && <span className="own some">路径中有连续空格（{spaces.map((s) => s.length + " 个").join("、")}）</span>}
+    </>
+  );
+}
+
 function PlannedFiles({ items, dirs, lastCopies }: { items: PlannedItem[]; dirs: string[]; lastCopies: number[] }) {
   const last = new Set(lastCopies);
   const [start, setStart] = useState(0);
@@ -33,15 +43,17 @@ function PlannedFiles({ items, dirs, lastCopies }: { items: PlannedItem[]; dirs:
   return (
     <>
       {last.size > 0 && (
-        <p className="callout bad">下方标出的 {count(last.size)} 份文件处理后，扫描范围内将不再有主内容完全相同的副本。请核对原件及备份。</p>
+        <p className="callout bad">下方标出的 {count(last.size)} 份文件，扫描范围内未核实到主内容及所需附加数据均一致的保留副本。请核对原件及备份。</p>
       )}
       {warnings > 0 && <p className="callout bad">有 {count(warnings)} 个文件存在媒体差异或未核对的内容，请查看清单中的提示。</p>}
       <ul className="problems" aria-label="这次将处理的文件" key={start}>
         {items.slice(start, end).map((item) => (
           <li key={item.key}>
-            <span className="where"><b>处理 </b>{fullPath(dirs[item.dir], item.name)}</span>
-            {last.has(item.key) && <span className="own some">本次将处理此内容的全部副本</span>}
-            {item.keeper && <span className="where"><b className="own">保留 </b>{fullPath(dirs[item.keeper.dir], item.keeper.name)}</span>}
+            <PlannedPath path={fullPath(dirs[item.dir], item.name)} />
+            {(item.flags & FLAG.attributes) !== 0 && <span className="own some">只读、隐藏或系统文件</span>}
+            {last.has(item.key) && <span className="own some">未核实到主内容和附加数据均一致的备份</span>}
+            {item.keeper && <PlannedPath path={fullPath(dirs[item.keeper.dir], item.keeper.name)} keep />}
+            {item.setup && setupNotes(item.setup).map((n) => <span key={n.text} className={n.lost ? "own some" : "muted"}>{n.text}</span>)}
             {item.media_warning && <span className="own some">{item.media_warning}</span>}
           </li>
         ))}
@@ -130,7 +142,7 @@ export function Confirm({ plan, action, tab, losing, hidden, result, items, onCa
                 <p className="callout bad">其中 {count(losing)} 个文档，不能保证它们的文字在留下的文档里都有，删了可能就没了。</p>
               )}
               {tab === "clips" && losing > 0 && (
-                <p className="callout bad">其中 {count(losing)} 个视频，留下的那份里没有它的全部内容，或者没有它清楚，删了就没了。</p>
+                <p className="callout bad">其中 {count(losing)} 个视频可能有未保留的画面、音轨或字幕，或清晰度更高。请逐项核对。</p>
               )}
               {tab === "clips" && losing === 0 && (
                 <p className="callout">片段与长视频的抽样画面相符。请另外核对字幕、配乐等细节。</p>
@@ -143,7 +155,7 @@ export function Confirm({ plan, action, tab, losing, hidden, result, items, onCa
               )}
               {(tab === "songs" || tab === "setups") && losing === 0 && (
                 <p className="callout">
-                  {tab === "songs" ? "扫描时未发现明显缺失的录音片段。歌手、专辑这些信息没有比" : "扫描时保留版本更新或相同"}。
+                  {tab === "songs" ? "扫描时未发现明显缺失的录音片段。歌手、专辑这些信息没有比" : "本次方案保留的版本更新或相同"}。
                 </p>
               )}
               {tab === "ai" && losing > 0 && (

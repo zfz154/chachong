@@ -7,7 +7,7 @@ use crate::winfs::{join, Reason};
 /// 没有上级文件夹（扫描的起点）
 pub const NO_PARENT: u32 = u32::MAX;
 /// 快照格式版本，结构有不兼容的改动时加一
-pub const SNAPSHOT_VERSION: u32 = 6;
+pub const SNAPSHOT_VERSION: u32 = 7;
 
 pub type Hash = [u8; 32];
 
@@ -58,6 +58,9 @@ pub struct FileRec {
     pub name: String,
     pub mtime: u64,
     pub ctime: u64,
+    /// 只读、隐藏、系统属性，执行前须和用户看到的一致。
+    #[serde(default)]
+    pub attributes: u32,
     pub content: u32,
     /// 硬链接的个数，1 表示普通文件
     pub links: u32,
@@ -106,6 +109,10 @@ pub struct Media {
     pub codec: String,
     #[serde(default)]
     pub frames: u32,
+    #[serde(default)]
+    pub unverified_frames: bool,
+    #[serde(default)]
+    pub resolution: Option<Hash>,
     /// 独立的静态封面也占一页。动画每帧停留时间以毫秒计。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frame_ms: Vec<u32>,
@@ -342,6 +349,13 @@ pub struct Snapshot {
     pub setups: Vec<(u32, u32)>,
     pub skips: Vec<Skip>,
     pub stats: Stats,
+    /// 未进入重复组的文件中，原本就无法核实的数量。删除后重算其余文件的状态。
+    #[serde(default)]
+    pub base_unchecked: [u64; 2],
+    #[serde(default)]
+    pub unread_sizes: [std::collections::HashSet<u64>; 2],
+    #[serde(default)]
+    pub incomplete_listing: [bool; 2],
     /// 完成时间，1970 年以来的毫秒数
     pub finished: i64,
 }

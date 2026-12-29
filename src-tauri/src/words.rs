@@ -157,9 +157,23 @@ fn word_part(xml: &[u8], out: &mut String) -> Option<()> {
     // 文本框会存两遍，后一遍是给旧版 Word 看的
     let mut fallback = 0;
     let mut inside = false;
+    let mut cell_depth = 0;
+    let mut checkbox = None;
     loop {
         let event = reader.read_event().ok()?;
         if let Event::Start(e) | Event::Empty(e) = &event {
+            if fallback == 0 {
+                match e.local_name().as_ref() {
+                    "checkBox" => checkbox = Some((false, None)),
+                    "checked" | "default" if checkbox.is_some() => {
+                        let on = e.attributes().flatten().find(|a| a.key.local_name().as_ref() == "val")
+                            .is_none_or(|a| !matches!(a.value.as_ref(), "0" | "false" | "off"));
+                        let (initial, checked) = checkbox.as_mut()?;
+                        if e.local_name().as_ref() == "checked" { *checked = Some(on); } else { *initial = on; }
+                    }
+                    _ => {}
+                }
+            }
             if fallback == 0 && e.local_name().as_ref() == "sym" {
                 let mut font = String::new();
                 let mut code = None;
@@ -184,6 +198,7 @@ fn word_part(xml: &[u8], out: &mut String) -> Option<()> {
         match event {
             Event::Start(e) => match e.local_name().as_ref() {
                 "Fallback" => fallback += 1,
+                "tc" if fallback == 0 => cell_depth += 1,
                 "tab" if fallback == 0 => out.push('\t'),
                 "t" => inside = true,
                 _ => {}
@@ -191,12 +206,27 @@ fn word_part(xml: &[u8], out: &mut String) -> Option<()> {
             Event::End(e) => match e.local_name().as_ref() {
                 "Fallback" => fallback -= 1,
                 "t" => inside = false,
-                "p" if fallback == 0 => out.push('\n'),
+                "checkBox" if fallback == 0 => {
+                    let (initial, checked) = checkbox.take()?;
+                    out.push(if checked.unwrap_or(initial) { '☑' } else { '☐' });
+                }
+                "p" if fallback == 0 => out.push(if cell_depth > 0 { ' ' } else { '\n' }),
+                "tc" if fallback == 0 => {
+                    cell_depth -= 1;
+                    if out.ends_with(' ') { out.pop(); }
+                    out.push('\t');
+                }
+                "tr" if fallback == 0 => {
+                    if out.ends_with('\t') { out.pop(); }
+                    out.push('\n');
+                }
                 _ => {}
             },
             Event::Empty(e) if fallback == 0 => match e.local_name().as_ref() {
                 "tab" => out.push('\t'),
-                "br" | "cr" | "p" => out.push('\n'),
+                "tc" => out.push('\t'),
+                "checkBox" => { checkbox = None; out.push('☐'); }
+                "br" | "cr" | "p" => out.push(if cell_depth > 0 { ' ' } else { '\n' }),
                 "noBreakHyphen" => out.push('-'),
                 _ => {}
             },
@@ -326,17 +356,19 @@ fn stands_alone(c: char) -> bool {
 fn join_wrapped(text: &str) -> String {
     let width = |l: &str| l.chars().map(|c| if stands_alone(c) || ('\u{FF00}'..='\u{FFEF}').contains(&c) { 2 } else { 1 }).sum::<usize>();
     let text = text.replace("\r\n", "\n").replace(['\r', '\u{000B}', '\u{000C}', '\u{2028}', '\u{2029}'], "\n").replace(['\u{FEFF}', '\u{200B}', '\u{00AD}', '\0'], "");
-    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    // 不能把首尾的空列当成缩进或行末空白。
+    let space = |c: char| c != '\t' && c.is_whitespace();
+    let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches(space)).filter(|l| !l.trim().is_empty()).collect();
     let mut widths: Vec<usize> = lines.iter().map(|l| width(l)).collect();
     let at = widths.len() * 95 / 100;
     let full = if widths.is_empty() { 0 } else { *widths.clone().select_nth_unstable(at).1 };
     let wraps = (30..=160).contains(&full);
     let mut out = String::with_capacity(text.len());
     for (i, line) in lines.iter().enumerate() {
-        out.push_str(if i == 0 { line } else { line.trim_start() });
+        out.push_str(if i == 0 { line } else { line.trim_start_matches(space) });
         let next = lines.get(i + 1);
         let ended = line.ends_with(['。', '！', '？', '…', '”', '」', '』', '.', '!', '?', ':', '：', ';', '；', '"']);
-        let new_paragraph = next.is_none_or(|n| n.starts_with(['\u{3000}', '\t']) || n.starts_with("  "));
+        let new_paragraph = next.is_none_or(|n| n.starts_with('\u{3000}') || n.contains('\t') || n.starts_with("  "));
         if wraps && !ended && !new_paragraph && !line.contains('\t') && widths[i] * 5 >= full * 4 {
             let (a, b) = (line.chars().last().unwrap(), next.unwrap().trim_start().chars().next().unwrap());
             if a == '-' && b.is_lowercase() {
@@ -362,6 +394,8 @@ pub struct Token {
     pub ends: bool,
     /// 制表符分隔的行结束，避免把相邻条目的价格和序号拼在一起。
     pub table_end: bool,
+    pub line_end: bool,
+    pub numeric: bool,
 }
 
 pub fn mix(mut h: u64) -> u64 {
@@ -389,17 +423,36 @@ fn half_width(c: char) -> char {
     if ('\u{FF01}'..='\u{FF5E}').contains(&c) { char::from_u32(c as u32 - 0xFEE0).unwrap() } else { c }
 }
 
+fn end_row(row: &mut [Token], line: &str, offset: usize) {
+    let Some(last) = row.last_mut() else { return };
+    last.line_end = true;
+    last.table_end = line.contains('\t');
+    if !last.table_end || !line.split('\t').any(|s| s.trim().is_empty()) { return; }
+    // 有空格子时，列号决定金额属于哪一方。把列号计入原词，不虚增“独有字词”。
+    let mut start = offset;
+    let mut tokens = row.iter_mut().peekable();
+    for (column, cell) in line.split('\t').enumerate() {
+        let end = start + cell.len();
+        while tokens.peek().is_some_and(|t| (t.start as usize) < end) {
+            let t = tokens.next().unwrap();
+            if column > 0 { t.hash = mix(t.hash ^ mix(column as u64)); }
+        }
+        start = end + 1;
+    }
+}
+
 pub fn tokens(text: &str) -> Vec<Token> {
     let mut out: Vec<Token> = Vec::with_capacity(text.len() / 3);
     let mut open = false;
     let mut unit = false;
-    let mut table = false;
+    let (mut first, mut start) = (0, 0);
     let horizontal = |c: char| c.is_whitespace() && !matches!(c, '\n' | '\r' | '\t');
+    let decimal = |s: &str| s.strip_prefix(['.', '．']).is_some_and(|r| r.starts_with(char::is_numeric));
     for (at, c) in text.char_indices() {
-        if c == '\t' { table = true; }
-        if c == '\n' && table {
-            if let Some(t) = out.last_mut() { t.table_end = true; }
-            table = false;
+        if c == '\n' {
+            end_row(&mut out[first..], &text[start..at], start);
+            first = out.len();
+            start = at + 1;
         }
         let period = c == '.' && text[at + 1..].chars().next().is_none_or(char::is_whitespace);
         let paragraph = c == '\n' && text[at + 1..].starts_with('\n');
@@ -416,8 +469,10 @@ pub fn tokens(text: &str) -> Vec<Token> {
             let previous_end = out.last().unwrap().end as usize;
             if previous_end != at { continue; }
             let previous = text[..at].chars().next_back();
-            let next = text[end as usize..].trim_start_matches(horizontal).chars().next();
-            if (previous.is_some_and(|v| "+-−±＋－≤≥≠<>=＜＞＝￥¥$＄€£".contains(v)) && next.is_some_and(char::is_numeric))
+            let rest = text[end as usize..].trim_start_matches(horizontal);
+            let next = rest.chars().next();
+            if (previous.is_some_and(|v| "+-−±＋－≤≥≠<>=＜＞＝￥¥$＄€£（(".contains(v))
+                    && (next.is_some_and(char::is_numeric) || decimal(rest)))
                 || (previous.is_some_and(char::is_numeric) && next.is_some_and(|n| "%％‰‱".contains(n))) {
                 continue;
             }
@@ -425,32 +480,39 @@ pub fn tokens(text: &str) -> Vec<Token> {
         let next_number = || text[end as usize..].chars().next().is_some_and(char::is_numeric);
         let after_number = open && text[..at].chars().next_back().is_some_and(char::is_numeric);
         // 比较符、选框、算式运算符具有独立语义，即使后面接的是变量或负号。
-        let symbol = "☑☒☐□■✓✔✗✘√×÷℃℉°′″≦≧≈≡≮≯".contains(c)
+        let symbol = "☑☒☐□■✓✔✗✘√×÷℃℉°′″≦≧≈≡≮≯∶".contains(c)
+            || "/*^".contains(c) && text[..at].trim_end_matches(horizontal).ends_with(char::is_alphanumeric)
+                && text[end as usize..].trim_start_matches(horizontal).starts_with(|n: char| n.is_alphanumeric() || "+-−±(".contains(n))
             || matches!(c, '\u{e000}'..='\u{f8ff}');
-        let sign = "+-±≤≥≠<>=¥$€£".contains(c) && {
+        let sign = "+-±≤≥≠<>=¥$€£∠(".contains(c) && {
             let rest = &text[end as usize..];
             let value = if matches!(c, '<' | '>') { rest.strip_prefix(['=', '＝']).unwrap_or(rest) } else { rest };
-            let next = value.trim_start_matches(horizontal).chars().next().map(half_width);
+            let value = value.trim_start_matches(horizontal);
+            let next = value.chars().next().map(half_width);
             "≤≥≠<>=".contains(c)
-                || next.is_some_and(|n| n.is_numeric() || "+-−±¥￥$€£".contains(n))
+                || decimal(value)
+                || next.is_some_and(|n| n.is_numeric() || "+-−±¥￥$€£".contains(n)
+                    || "+-±∠".contains(c) && n.is_alphabetic())
                 || "¥$€£".contains(c) && after_number
         };
-        let separator = matches!(c, '.' | ',') && after_number && next_number();
-        let suffix = matches!(c, '%' | '‰' | '‱') && open
-            && text[..at].trim_end_matches(horizontal).chars().next_back().is_some_and(char::is_numeric);
+        let separator = (c == '.' || c == ',' && after_number) && next_number();
+        let suffix = open && (matches!(c, '%' | '‰' | '‱')
+            && text[..at].trim_end_matches(horizontal).chars().next_back().is_some_and(char::is_numeric)
+            || c == ')' && after_number && text[out.last().unwrap().start as usize..].starts_with(['(', '（']));
         if !c.is_alphanumeric() && !sign && !separator && !suffix && !symbol {
             open = false;
         } else if stands_alone(c) || symbol {
-            out.push(Token { hash: mix(c as u64 + 1), start: at as u32, end, ends: false, table_end: false });
+            out.push(Token { hash: mix(c as u64 + 1), start: at as u32, end, ends: false, table_end: false, line_end: false, numeric: false });
             open = false;
         } else {
             if !open || sign {
-                out.push(Token { hash: 7, start: at as u32, end, ends: false, table_end: false });
+                out.push(Token { hash: 7, start: at as u32, end, ends: false, table_end: false, line_end: false, numeric: false });
                 unit = c.is_alphabetic() && text[..at].trim_end_matches(horizontal).chars().next_back().is_some_and(char::is_numeric)
                     && measurement(&text[at..]);
                 open = true;
             }
             let last = out.last_mut().unwrap();
+            last.numeric |= c.is_numeric();
             // SI 前缀区分大小写，20 MW 与 20 mW 不等价。
             if c.is_alphabetic() && after_number { unit = measurement(&text[at..]); }
             if unit {
@@ -464,9 +526,7 @@ pub fn tokens(text: &str) -> Vec<Token> {
             if suffix { open = false; }
         }
     }
-    if table {
-        if let Some(t) = out.last_mut() { t.table_end = true; }
-    }
+    end_row(&mut out[first..], &text[start..], start);
     out
 }
 
@@ -487,6 +547,44 @@ mod tests {
         assert!(!same("20 MW", "20 mW"));
         assert!(same("２０ＭＷ", "20MW"));
         assert!(!same("第10章", "第1 0章"));
+    }
+
+    #[test]
+    fn prices_and_operators_survive_tokenization() {
+        for (a, b) in [(".5%", "5%"), ("-.5V", "+.5V"), ("±U", "U"), ("P=U+I", "P=U-I"),
+            ("基价+调整额", "基价-调整额"), ("+叁仟元", "-叁仟元"), ("(3500)", "3500")] {
+            let d = crate::difference::compare(format!("按{a}结算。"), format!("按{b}结算。"));
+            assert_eq!((d.a.only, d.b.only, d.places.len()), (1, 1, 1), "{a} {b}");
+        }
+        assert_eq!(words("-.5V + .5％ （3500）元"), ["-.5V", "+ .5％", "（3500）", "元"]);
+    }
+
+    #[test]
+    fn legacy_checkbox_uses_current_value_or_initial_state() {
+        for (current, expected) in [("", "☑"), ("<w:checked w:val='0'/>", "☐"), ("<w:checked/>", "☑")] {
+            let xml = format!("<w:p><w:checkBox><w:default w:val='1'/>{current}</w:checkBox><w:t>验收合格</w:t></w:p>");
+            let mut out = String::new();
+            word_part(xml.as_bytes(), &mut out).unwrap();
+            assert_eq!(out, format!("{expected}验收合格\n"));
+        }
+    }
+
+    #[test]
+    fn word_table_and_tabbed_text_keep_empty_payment_columns() {
+        let read = |cells: [&str; 3]| {
+            let mut out = String::new();
+            let row = cells.map(|s| format!("<w:tc><w:p><w:t>{s}</w:t></w:p></w:tc>")).join("");
+            word_part(format!("<w:tbl><w:tr>{row}</w:tr></w:tbl>").as_bytes(), &mut out).unwrap();
+            assert_eq!(join_wrapped(&out), format!("{}\n", cells.join("\t")));
+            out
+        };
+        for (a, b) in [(["违约金", "3000", ""], ["违约金", "", "3000"]), (["3000", "", "元"], ["", "3000", "元"])] {
+            let d = crate::difference::compare(read(a), read(b));
+            assert_eq!((d.a.only, d.b.only, d.places.len()), (1, 1, 1));
+            let side = &d.places[0].b;
+            assert!(side.pieces.iter().any(|p| p.only && p.text.contains("3000")));
+            assert_eq!(side.pieces.iter().map(|p| p.text.matches('│').count()).sum::<usize>(), 2);
+        }
     }
 
     #[test]

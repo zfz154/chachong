@@ -66,11 +66,14 @@ impl Exclusions {
 
     pub fn skips_dir(&self, parent: &str, name: &str) -> bool {
         // 回收站要跳过：里面的文件随时会被清空，不能当成“还留着一份”
-        const ANYWHERE: [&str; 9] = [
+        const ANYWHERE: &[&str] = &[
             "$recycle.bin",
             "system volume information",
             "#recycle",
             "@recycle",
+            "@recyclebin",
+            "recycler",
+            "recycled",
             "@recently-snapshot",
             "@eadir",
             ".trash",
@@ -80,7 +83,9 @@ impl Exclusions {
         const AT_ROOT: [&str; 7] =
             ["$winreagent", "$sysreset", "$windows.~bt", "$windows.~ws", "config.msi", "recovery", "windows.old"];
         let lower = name.to_lowercase();
-        if ANYWHERE.contains(&lower.as_str()) || lower.starts_with(".trash-") {
+        let trash_files = lower == "files"
+            && parent.trim_end_matches('\\').rsplit('\\').next().is_some_and(|s| s.eq_ignore_ascii_case("trash"));
+        if ANYWHERE.contains(&lower.as_str()) || lower.starts_with(".trash-") || trash_files {
             return true;
         }
         if is_drive_root(parent) && AT_ROOT.contains(&lower.as_str()) {
@@ -135,7 +140,11 @@ impl Portable {
     pub fn observe(&mut self, name: &str) -> bool {
         let ext = extension(name);
         self.exe |= matches!(ext.as_str(), "exe" | "com");
-        self.data |= name.eq_ignore_ascii_case(".env") || matches!(ext.as_str(),
+        let config = name.rsplit_once('.').map_or("", |(stem, _)| stem).to_ascii_lowercase();
+        self.data |= name.eq_ignore_ascii_case(".env")
+            || (matches!(ext.as_str(), "xml" | "dat")
+                && matches!(config.as_str(), "settings" | "config" | "options" | "preferences" | "prefs" | "storage" | "userdata" | "user.config"))
+            || matches!(ext.as_str(),
             "ini" | "conf" | "cfg" | "config" | "toml" | "json" | "yaml" | "yml" |
             "sqlite" | "sqlite3" | "db" | "psm1" | "psd1");
         self.exe && self.data

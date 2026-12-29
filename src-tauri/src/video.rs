@@ -142,12 +142,18 @@ pub fn sound(path: &str, ctl: &Control, feed: &mut dyn FnMut(&[u8])) -> Result<O
 /// 边读边处理。返回是否有输出、是否正常退出、错误消息。
 fn stream(path: &str, audio_only: bool, args: &[&str], ctl: &Control, feed: &mut dyn FnMut(&[u8])) -> Result<(bool, bool, String), VideoFail> {
     let tool = tool().ok_or(VideoFail::NoTool)?;
-    let mut child = Command::new(tool)
+    let mut cmd = Command::new(tool);
+    cmd
         .args(["-hide_banner", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-threads", "1", "-vn", "-dn"])
         .args(if audio_only { &["-sn"][..] } else { &["-copyts", "-xerror"][..] })
         .arg("-i")
         .arg(verbatim(path))
-        .args(args)
+        .args(args);
+    pipe(&mut cmd, ctl, feed)
+}
+
+fn pipe(cmd: &mut Command, ctl: &Control, feed: &mut dyn FnMut(&[u8])) -> Result<(bool, bool, String), VideoFail> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -256,7 +262,27 @@ pub(crate) fn check_tracks(path: &str, media: &mut Media, ctl: &Control) -> Resu
 /// 时长、画面大小、编码
 pub fn probe(path: &str, size: u64, ctl: &Control) -> Result<Media, VideoFail> {
     let output = run(path, &[], &[], ctl)?;
-    parse(&String::from_utf8_lossy(&output.err), size).ok_or(VideoFail::Unreadable)
+    let mut media = parse(&String::from_utf8_lossy(&output.err), size).ok_or(VideoFail::Unreadable)?;
+    // 备用音轨和字幕能把容器时长拉长。只走首条非封面视频流，按其末包时刻取样。
+    if media.audio.len() > 1 || !media.subtitles.is_empty() || media.video_tracks > 1 {
+        match run(path, &["-v", "error", "-nostats"], &["-map", "0:V:0", "-c", "copy", "-f", "null", "-", "-progress", "pipe:1"], ctl) {
+            Err(VideoFail::Cancelled) => return Err(VideoFail::Cancelled),
+            Ok(out) if out.success => {
+                let time = String::from_utf8_lossy(&out.out).lines().rev()
+                    .find_map(|s| s.strip_prefix("out_time_us=")?.parse::<u64>().ok());
+                if let Some(us) = time.filter(|&v| v > 0) {
+                    // 有 B 帧的流最后的解码时刻可能比显示时刻稍早。
+                    let end = us as f32 * 1e-6;
+                    if media.seconds - end > (2.0 / media.fps.max(1.0)).max(0.2) {
+                        media.seconds = end;
+                        media.kbps = size as f32 * 8.0 / end / 1000.0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(media)
 }
 
 /// 音乐的编码和码率。封面图不算在码率里
@@ -413,6 +439,42 @@ pub(crate) fn different_intervals(a: &Overview, b: &Overview, same_size: bool) -
         }
     }
     mask
+}
+
+/// 两边的帧数、时刻已对齐。逐帧在较小一份的原尺寸核对局部，内存只保留当前一对。
+pub(crate) fn resized_intervals(paths: [&str; 2], (w, h): (u32, u32), overview: &Overview, ctl: &Control) -> Result<u8, VideoFail> {
+    if w == 0 || h == 0 || w.max(h) > 4096 { return Err(VideoFail::Unreadable); }
+    let mut cmd = Command::new(tool().ok_or(VideoFail::NoTool)?);
+    cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-xerror", "-filter_complex_threads", "1"]);
+    for path in paths {
+        cmd.args(["-protocol_whitelist", "file", "-threads", "1", "-an", "-sn", "-dn", "-i"]).arg(verbatim(path));
+    }
+    let scale = format!("scale={w}:{h}:flags=area,format=gray,setsar=1,settb=1/25,setpts=N");
+    let graph = format!("[0:V:0]{scale}[a];[1:V:0]{scale}[b];[a][b]vstack=shortest=1[out]");
+    cmd.args(["-filter_complex", &graph, "-map", "[out]", "-fps_mode", "passthrough", "-enc_time_base", "1/25",
+        "-frames:v", "1801", "-threads", "1", "-f", "rawvideo", "-"]);
+    let size = w as usize * h as usize;
+    let mut pending = Vec::with_capacity(2 * size + 65536);
+    let mut n = 0;
+    let mut mask = 0u8;
+    let count = overview.frames.len();
+    let (_, ok, err) = pipe(&mut cmd, ctl, &mut |data| {
+        pending.extend_from_slice(data);
+        let full = pending.len() / (2 * size) * (2 * size);
+        for pair in pending[..full].chunks_exact(2 * size) {
+            if n < count {
+                let bit = 1 << (n * crate::look::MOMENTS / count);
+                // 运动边缘的重编码噪点比静态图片多，要求同一 16×16 小块内至少 20 个明显变化点。
+                if mask & bit == 0 && crate::similar::resized_change(&pair[..size], &pair[size..], w as usize, h as usize, 20) {
+                    mask |= bit;
+                }
+            }
+            n += 1;
+        }
+        pending.drain(..full);
+    })?;
+    if !ok || !err.is_empty() || n != count || !pending.is_empty() { return Err(VideoFail::Unreadable); }
+    Ok(mask)
 }
 
 /// 第 `at` 秒的画面，拉伸成 w × h，每像素三个字节
