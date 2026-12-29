@@ -51,7 +51,7 @@ pub struct Summary {
     pub places: Vec<Place>,
     /// 选了“移到回收站”，但所在的盘没有回收站，这次不处理的文件数
     pub no_recycle: u64,
-    /// 相同文件中只有受保护位置存在可用副本，须在确认时单独提示。
+    /// 本次处理依赖受保护位置中的保留件，须在确认时单独提示。
     pub guarded_only: u64,
     /// 不能处理的，比如一组全勾上了
     pub blocked: Vec<Problem>,
@@ -123,7 +123,7 @@ fn streams_match(v: &FileRec, k: &FileRec) -> bool {
         || k.streams.as_ref().is_some_and(|other| other.len() >= names.len()))
 }
 
-fn guarded(snap: &Snapshot, id: u32) -> bool {
+pub(crate) fn guarded(snap: &Snapshot, id: u32) -> bool {
     let record = &snap.files[id as usize];
     let dir = &snap.dirs[record.dir as usize];
     record.attributes != 0 || dir.attributes != 0 || dir.protect.is_some()
@@ -182,6 +182,31 @@ const MAYBE_SAME: &str = "两份在不同的网络盘上，名字也一样，可
 /// 处理内容相同的文件
 pub fn plan(snap: &Snapshot, keys: &[u32], action: Action) -> Plan {
     make_plan(snap, by_content(snap), None, keys, action)
+}
+
+/// 查重模式不能任挑一份当备份。优先保留不释放空间的硬链接及附加数据较全的副本，
+/// 对不兼容的流各自留一份，再用实际删除方案复核可释放量。
+pub(crate) fn find_saving(snap: &Snapshot, groups: &[Group]) -> u64 {
+    let volumes: Vec<_> = snap.roots.iter().map(|r| volume_of(r)).collect();
+    let omitted = exclusions(snap);
+    let mut candidates = Vec::new();
+    for group in groups {
+        let mut ids: Vec<_> = group.items.iter().map(|i| i.key)
+            .filter(|&id| !excluded(snap, id, &omitted)).collect();
+        ids.sort_by_key(|&id| {
+            let f = &snap.files[id as usize];
+            (f.links == 1, std::cmp::Reverse(f.streams.as_ref().map(Vec::len)), f.ea == EaState::Empty)
+        });
+        let mut keep = Vec::new();
+        for id in ids {
+            if snap.files[id as usize].links == 1 && keep.iter().any(|&k| can_vouch(snap, &volumes, id, k)) {
+                candidates.push(id);
+            } else {
+                keep.push(id);
+            }
+        }
+    }
+    plan(snap, &candidates, Action::Delete).summary.bytes
 }
 
 /// 处理看着像的图片或视频；`groups` 是界面上看到的分组
@@ -246,7 +271,8 @@ fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, 
                 let b = content(k);
                 (a == b || g.direct.contains(&(a.min(b), a.max(b)))) && can_vouch(snap, &volumes, f, k)
             };
-            if let Some(k) = left.find(direct) {
+            // 对同一目标存在多个直接匹配时优先依靠未受保护的保留件。
+            if let Some(k) = left.clone().find(|&k| !guarded(snap, k) && direct(&k)).or_else(|| left.find(direct)) {
                 keepers.insert(f, k);
                 return None;
             }
@@ -271,7 +297,7 @@ fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, 
     }
 
     summary.files = files.len() as u64;
-    summary.guarded_only = guarded_keepers.len() as u64;
+    summary.guarded_only = (guarded_keepers.len() + keepers.values().filter(|&&k| guarded(snap, k)).count()) as u64;
     let mut places: BTreeMap<&str, Place> = BTreeMap::new();
     for &f in &files {
         let volume = &volumes[root_of(snap, f)];
@@ -404,6 +430,8 @@ struct Worker<'a> {
     shared: crate::places::SharedPlaces,
     /// 只复用一直开着、没有释放过的保留文件。
     verified: Option<(u32, Held)>,
+    /// 同一方案先前已成功永久删除的硬链接名称，按磁盘文件累计。
+    removed_links: HashMap<u32, u32>,
     out: Outcome,
 }
 
@@ -436,7 +464,7 @@ fn check_streams(snap: &Snapshot, victim: u32, keeper: u32, ctl: &Control) -> Re
 }
 
 impl Worker<'_> {
-    fn read_and_check(&self, mut file: File, path: &str, id: u32, keeper: Option<&HandleInfo>) -> Result<Held, Stop> {
+    fn check_handle(&self, file: &File, path: &str, id: u32, keeper: Option<&HandleInfo>, final_check: bool) -> Result<HandleInfo, Stop> {
         let record = &self.snap.files[id as usize];
         let expect = &self.snap.contents[record.content as usize];
         if winfs::is_link(path).unwrap_or(true) {
@@ -445,12 +473,12 @@ impl Worker<'_> {
         // 目录联接或盘符可能在扫描后被重新指向别处。核对已经打开的实际文件。
         let root = root_of(self.snap, id);
         let expected = actual_path(self.snap, id, path);
-        let actual = winfs::final_path(&file).map_err(|_| Stop::Skip("无法核实文件所在的实际目录".into()))?;
+        let actual = winfs::final_path(file).map_err(|_| Stop::Skip("无法核实文件所在的实际目录".into()))?;
         if !crate::places::same_path(&actual, &expected) ||
             (self.snap.mode == Mode::Compare && root == 1 && crate::places::is_inside(&actual, &self.snap.actual_roots[0])) {
             return Err(Stop::Skip("文件的实际位置已改变，请重新扫描".into()));
         }
-        let info = handle_info(&file).map_err(|e| skip(Reason::of(&e)))?;
+        let info = handle_info(file).map_err(|e| skip(Reason::of(&e)))?;
         if let Some(kept) = keeper {
             self.distinct(&info, kept)?;
         }
@@ -458,14 +486,16 @@ impl Worker<'_> {
             return Err(Stop::Skip("同一路径的文件已被替换，请重新扫描".into()));
         }
         if (keeper.is_some() || record.ea != EaState::Empty)
-            && (record.ea == EaState::Unknown || winfs::extended_attributes(&file) != record.ea) {
+            && (record.ea == EaState::Unknown || winfs::extended_attributes(file) != record.ea) {
             return Err(Stop::Skip("扩展属性已改变或无法核实，请重新扫描".into()));
         }
         let attrs = file.metadata().map_err(|e| skip(Reason::of(&e)))?.file_attributes();
         if attrs & crate::scan::GUARDED_ATTRIBUTES != record.attributes {
             return Err(Stop::Skip("只读、隐藏或系统属性已改变，请重新扫描".into()));
         }
-        if self.plan.files.contains(&id) && info.links != record.links {
+        let removed = self.removed_links.get(&record.phys).copied().unwrap_or(0);
+        // 先比较目标和保留件身份，优先报告两者变成同一文件。最终复核再查所有句柄。
+        if (keeper.is_some() || final_check) && record.links.checked_sub(removed) != Some(info.links) {
             return Err(Stop::Skip("硬链接数量发生变化，请重新扫描".into()));
         }
         let dir = &self.snap.dirs[record.dir as usize];
@@ -478,12 +508,18 @@ impl Worker<'_> {
         if attrs != dir.attributes {
             return Err(Stop::Skip("上级目录的隐藏或系统属性已改变，请重新扫描".into()));
         }
-        if kind.is_some() && kind != dir.protect {
+        if kind != dir.protect {
             return Err(Stop::Skip("程序、项目或软件数据目录的保护类型已改变，请重新扫描".into()));
         }
         if info.size != expect.size {
             return Err(Stop::Skip(CHANGED.into()));
         }
+        Ok(info)
+    }
+
+    fn read_and_check(&self, mut file: File, path: &str, id: u32, keeper: Option<&HandleInfo>) -> Result<Held, Stop> {
+        let info = self.check_handle(&file, path, id, keeper, false)?;
+        let expect = &self.snap.contents[self.snap.files[id as usize].content as usize];
         self.prog.set_current(path);
         if expect.sampled {
             return Err(Stop::Skip("上次只做了抽样，请重新扫描后再处理".into()));
@@ -592,7 +628,7 @@ impl Worker<'_> {
         let _streams = check_streams(self.snap, victim, keeper, self.ctl)?;
         // 确认时曾依赖一个未选中的相同副本。若它已失效，不能继续按旧的风险提示删除。
         let backup = self.plan.backups.get(&victim).copied();
-        let _backup = if let Some(id) = backup.filter(|&id| id != keeper) {
+        let held_backup = if let Some(id) = backup.filter(|&id| id != keeper) {
             let copy = self.snap.file_path(id);
             let changed = || Stop::Skip("确认后同内容备份已失效，可能只剩最后一份，请重新扫描并确认".into());
             let open = winfs::open_guard(&copy).map_err(|_| changed())?;
@@ -602,19 +638,35 @@ impl Worker<'_> {
                 Err(_) => return Err(changed()),
             }
         } else { None };
-        let omitted = exclusions(self.snap);
-        if [Some(victim), Some(keeper), backup].into_iter().flatten().any(|id| excluded(self.snap, id, &omitted)) {
-            return Err(Stop::Skip("排除范围已变化，请重新扫描".into()));
-        }
         self.ctl.checkpoint()?;
-        let start = self.log.begin(self.plan.action, &path, size, &self.snap.file_path(keeper))?;
-        let removed = match self.plan.action {
+        let kept_path = self.snap.file_path(keeper);
+        let start = self.log.begin(self.plan.action, &path, size, &kept_path)?;
+        // 主内容和已核对的流仍持有句柄。暂停、核验备份或同步日志期间，目录、
+        // 链接数和新增的流依然可能变化。最后一次可暂停操作之后才做最终复核。
+        let final_check = || -> Result<(), Stop> {
+            self.ctl.checkpoint()?;
+            let omitted = exclusions(self.snap);
+            if [Some(victim), Some(keeper), backup].into_iter().flatten().any(|id| excluded(self.snap, id, &omitted)) {
+                return Err(Stop::Skip("排除范围已变化，请重新扫描".into()));
+            }
+            if let (Some(id), Some((copy, _))) = (backup, &held_backup) {
+                self.check_handle(&copy.file, &self.snap.file_path(id), id, Some(&held.info), true)?;
+            }
+            self.check_handle(&kept.file, &kept_path, keeper, None, true)?;
+            self.check_handle(&held.file, &path, victim, Some(&kept.info), true)?;
+            if file.streams.is_none() || winfs::named_streams(&path) != file.streams {
+                return Err(Stop::Skip("附加数据流在核对期间发生变化或无法读取，没有删除".into()));
+            }
+            Ok(())
+        };
+        let checked = final_check();
+        let removed = checked.and_then(|_| match self.plan.action {
             Action::Delete => winfs::delete_open_file(held.file).map_err(|e| skip(Reason::of(&e))),
             Action::Recycle => winfs::recycle_checked(&path, held.info).map(|place| {
                 self.out.in_bin.push(place);
                 drop(held);
             }).map_err(Stop::Skip),
-        };
+        });
         if let Err(reason) = removed {
             self.log.finish(start, self.plan.action, false)?;
             return Err(reason);
@@ -622,6 +674,9 @@ impl Worker<'_> {
         self.out.files += 1;
         self.out.bytes += size;
         self.out.gone_files.push(victim);
+        if self.plan.action == Action::Delete && file.links > 1 {
+            *self.removed_links.entry(file.phys).or_default() += 1;
+        }
         self.log.finish(start, self.plan.action, true)?;
         let survived = self.keeper_survived(victim, keeper);
         self.verified = Some((keeper, kept));
@@ -652,6 +707,7 @@ pub fn execute(snap: &Snapshot, plan: &Plan, ctl: &Control, prog: &Progress, log
         prog,
         log,
         verified: None,
+        removed_links: HashMap::new(),
         out: Outcome::default(),
     };
     worker.out.problems = plan.summary.blocked.clone();
@@ -772,7 +828,7 @@ mod tests {
         let mut worker = Worker {
             shared: crate::places::SharedPlaces::load(),
             snap: &snap, plan: &plan, volumes: snap.roots.iter().map(|r| volume_of(r)).collect(),
-            ctl: &ctl, prog: &prog, log: &mut test_log, verified: None, out: Outcome::default(),
+            ctl: &ctl, prog: &prog, log: &mut test_log, verified: None, removed_links: HashMap::new(), out: Outcome::default(),
         };
         assert!(worker.remove_file(1).is_ok());
         assert!(fs::OpenOptions::new().write(true).open(&keeper).is_err());

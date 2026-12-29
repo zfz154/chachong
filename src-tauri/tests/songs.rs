@@ -172,6 +172,22 @@ fn a_silent_first_track_uses_the_default_track_and_its_codec() {
 }
 
 #[test]
+fn a_low_frequency_channel_is_checked_before_recommending_a_copy() {
+    let lab = Lab::new("surround");
+    for (name, effect) in [("a.wav", "anullsrc=r=8000:cl=mono:d=26"), ("b.wav", "sine=f=70:r=8000:d=26")] {
+        assert!(Command::new(video::tool().unwrap()).args(["-v", "error", "-nostdin", "-filter_complex_threads", "1",
+            "-f", "lavfi", "-i", "anoisesrc=color=pink:sample_rate=8000:duration=26:seed=1047",
+            "-f", "lavfi", "-i", effect, "-filter_complex", "[0:a][1:a]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR,pan=5.1|FC=c0|LFE=c1[a]",
+            "-map", "[a]", "-c:a", "pcm_s16le", "-threads", "1"]).arg(lab.path(name)).status().unwrap().success());
+    }
+    let snap = lab.scan(&["."]);
+    let v = view(&snap);
+    let other = v.songs[0].items.iter().find(|i| !i.keep).unwrap();
+    assert!(other.score.is_none() && !other.tick);
+    assert!(other.song.as_ref().unwrap().track_warning.as_ref().unwrap().contains("低频"));
+}
+
+#[test]
 fn additional_audio_tracks_are_kept_and_reported() {
     let lab = Lab::new("music-tracks");
     for name in ["brief", "full"] {

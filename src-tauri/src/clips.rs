@@ -138,10 +138,45 @@ fn moments(parts: &[Part]) -> Vec<(usize, f32, f32)> {
     out
 }
 
-fn listen(path: &str, ctl: &Control) -> Result<Vec<Mark>, VideoFail> {
-    let mut listener = Listener::default();
-    video::sound(path, 0, ctl, &mut |bytes| listener.feed(bytes))?;
-    Ok(listener.finish())
+fn listen(path: &str, multiple: bool, ctl: &Control) -> Result<Vec<Mark>, VideoFail> {
+    let track = |n| {
+        let mut listener = Listener::default();
+        video::sound(path, n, ctl, &mut |bytes| listener.feed(bytes))?;
+        Ok::<_, VideoFail>(listener.finish())
+    };
+    let first = track(0);
+    if !multiple || first == Err(VideoFail::Cancelled) { return first; }
+    let default = match video::probe_song(path, 0, ctl) {
+        Ok(song) => song.default_track,
+        Err(VideoFail::Cancelled) => return Err(VideoFail::Cancelled),
+        Err(_) => return first,
+    };
+    let Some(n) = default.filter(|&n| n != 0) else { return first };
+    match track(n) {
+        Ok(mut marks) => {
+            marks.extend(first.unwrap_or_default());
+            marks.sort_unstable_by_key(|m| (m.at, m.kind));
+            marks.dedup();
+            Ok(marks)
+        }
+        Err(VideoFail::Cancelled) => Err(VideoFail::Cancelled),
+        Err(_) => first,
+    }
+}
+
+/// 一处原片只能对应一次，并且两边都要有实际可用的画面。
+fn within(parts: Vec<Part>, seconds: f32) -> Vec<Part> {
+    let mut parts = crate::songs::in_order(parts);
+    let mut end = 0.0_f32;
+    for p in &mut parts {
+        let overlap = (end - p.at).max(0.0);
+        p.from += overlap;
+        p.at += overlap;
+        p.seconds = (p.seconds - overlap).min(seconds - p.at).max(0.0);
+        end = p.at + p.seconds;
+    }
+    parts.retain(|p| p.seconds > 0.001);
+    parts
 }
 
 /// 一段视频的位置和它的声音
@@ -152,12 +187,12 @@ struct Heard<'a> {
 }
 
 /// 核对画面，定下短的每一截到底在长的哪里。画面读不出来的返回空的，下次再试
-fn settle(short: &Heard, long: &str, mut hits: Vec<(u32, i32)>, large: bool, ctl: &Control) -> Result<Option<Checked>, Cancelled> {
+fn settle(short: &Heard, long: &str, seconds: f32, mut hits: Vec<(u32, i32)>, large: bool, ctl: &Control) -> Result<Option<Checked>, Cancelled> {
     // 看过的时刻不用再看：换位置时，没问题的那几截还是原来的
     let mut known: HashMap<(i32, i32), (f32, bool)> = HashMap::new();
     let place = |x: f32, y: f32| ((x * 100.0) as i32, (y * 100.0) as i32);
     for _ in 0..TRIES {
-        let parts = ranges(short.marks, &mut hits.clone(), short.seconds);
+        let mut parts = within(ranges(short.marks, &mut hits.clone(), short.seconds), seconds);
         if covered(&parts) * 100.0 < short.seconds * LEAST {
             break;
         }
@@ -186,6 +221,17 @@ fn settle(short: &Heard, long: &str, mut hits: Vec<(u32, i32)>, large: bool, ctl
         if wrong.is_empty() {
             let all = scores(None);
             let score = if all.len() < 3 { 0.0 } else { similar::most(all).unwrap_or(0.0) };
+            if score >= similar::LOWEST && seconds <= 60.0 {
+                let checked = video::overview(short.path, ctl).and_then(|a| {
+                    video::overview(long, ctl).map(|b| video::clip_frames(&a, &b, &parts))
+                });
+                match checked {
+                    Ok(verified) => parts = verified,
+                    Err(VideoFail::Cancelled) => return Err(Cancelled),
+                    Err(_) => {} // 超过 1800 帧或无法补验，仍按抽样结果提示核对。
+                }
+                if covered(&parts) * 100.0 < short.seconds * LEAST { break; }
+            }
             return Ok(Some(Checked { score, parts }));
         }
         // 这几截的画面不对：不许再用这个位置，看看别处还有没有
@@ -267,7 +313,7 @@ impl Index {
         best.into_iter().map(|b| b.0).collect()
     }
 
-    fn get(&self, kind: u32) -> &[(u32, u32)] {
+    pub(crate) fn get(&self, kind: u32) -> &[(u32, u32)] {
         &self.list[self.start[kind as usize] as usize..self.start[kind as usize + 1] as usize]
     }
 }
@@ -301,7 +347,8 @@ pub(crate) fn find(
     run_tasks((0..targets.len()).collect(), &targets, volumes, VIDEO_THREADS, ctl, &|t| {
         let c = &targets[t];
         prog.set_current(&c.path);
-        match listen(&c.path, ctl) {
+        let multiple = media(ids[todo[t]]).is_some_and(|m| m.audio.len() > 1);
+        match listen(&c.path, multiple, ctl) {
             Ok(marks) => {
                 cache.save_sound(&c.path, c.size, c.cache_stamp, &marks);
                 lock(&fresh).push((todo[t], marks));
@@ -338,7 +385,7 @@ pub(crate) fn find(
             let length = seconds(ids[n]);
             let mut out: Vec<(u32, bool)> = Vec::new();
             for file in index.near(short, n, 0).into_iter().filter(|&f| !sure.contains(&(ids[n] as u32, ids[f as usize] as u32))) {
-                let share = covered(&ranges(short, &mut index.hits(short, file), length));
+                let share = covered(&within(ranges(short, &mut index.hits(short, file), length), seconds(ids[file as usize])));
                 if share * 100.0 >= length * LEAST {
                     out.push((file, share + 2.5 >= length));
                 }
@@ -368,7 +415,7 @@ pub(crate) fn find(
                 None => {
                     let large = [short, long].iter().any(|&i| media(i).is_some_and(|m| m.width as u64 * m.height as u64 > LARGE));
                     let heard = Heard { path: &list[short].path, seconds: seconds(short), marks: &sounds[todo[t]] };
-                    let Some(done) = settle(&heard, &list[long].path, index.hits(heard.marks, *at), large, ctl)? else { continue };
+                    let Some(done) = settle(&heard, &list[long].path, seconds(long), index.hits(heard.marks, *at), large, ctl)? else { continue };
                     cache.save_clip(&hash(short), &hash(long), &done);
                     done
                 }
@@ -432,6 +479,17 @@ mod tests {
         let parts = match_up(&other, &marks(0, 5000));
         assert_eq!(parts.len(), 1);
         assert!(parts[0].at == 0.0 && (parts[0].from - 9.6).abs() < 0.1, "{parts:?}");
+    }
+
+    #[test]
+    fn repeated_or_out_of_range_reference_time_cannot_count_twice() {
+        let repeated = vec![Part { from: 0.0, at: 5.0, seconds: 16.0 }, Part { from: 16.0, at: 5.0, seconds: 16.0 }];
+        assert_eq!(covered(&within(repeated, 40.0)), 16.0);
+        let clipped = within(vec![Part { from: 0.0, at: 24.0, seconds: 16.8 }], 40.0);
+        assert_eq!(covered(&clipped), 16.0);
+        let overlap = within(vec![Part { from: 0.0, at: 0.0, seconds: 10.0 }, Part { from: 10.0, at: 9.5, seconds: 10.0 }], 40.0);
+        assert_eq!(covered(&overlap), 19.5);
+        assert_eq!((overlap[1].at, overlap[1].from), (10.0, 10.5));
     }
 
     #[test]

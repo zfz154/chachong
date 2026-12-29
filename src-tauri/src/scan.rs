@@ -76,10 +76,19 @@ pub fn check_roots(mode: Mode, roots: &[String]) -> Result<Vec<String>, String> 
 }
 
 pub fn check_roots_excluding(mode: Mode, roots: &[String], exclude: &[String]) -> Result<Vec<String>, String> {
-    select_roots(mode, roots, &exclusion_rules(roots, exclude)).map(|(paths, _)| paths)
+    let mut selected = select_roots(mode, roots, &exclusion_rules(roots, exclude))?;
+    selected.roots.extend(selected.projects.into_iter().map(|(path, _)| path));
+    Ok(selected.roots)
 }
 
-fn select_roots(mode: Mode, roots: &[String], rules: &Exclusions) -> Result<(Vec<String>, u64), String> {
+struct Selection {
+    roots: Vec<String>,
+    skipped: u64,
+    // 已被上级覆盖的项目资料入口，保留选择意图，但不重复遍历。
+    projects: Vec<(String, String)>,
+}
+
+fn select_roots(mode: Mode, roots: &[String], rules: &Exclusions) -> Result<Selection, String> {
     let mut list = Vec::new();
     let mut actual = Vec::new();
     let mut skipped = 0;
@@ -118,30 +127,40 @@ fn select_roots(mode: Mode, roots: &[String], rules: &Exclusions) -> Result<(Vec
         if is_inside(a, b) || is_inside(b, a) || is_inside(&actual[0], &actual[1]) || is_inside(&actual[1], &actual[0]) {
             return Err("一个文件夹在另一个里面，没法对比".into());
         }
-        return Ok((list, skipped));
+        return Ok(Selection { roots: list, skipped, projects: vec![] });
     }
     let mut kept: Vec<String> = Vec::new();
+    let mut projects = Vec::new();
+    let shared = SharedPlaces::load();
     let identities: Vec<_> = list.iter().map(|r| winfs::folder_identity(r)).collect();
     for (i, root) in list.iter().enumerate() {
-        let covered = actual.iter().enumerate().any(|(j, other)| {
+        let duplicate = actual.iter().enumerate().any(|(j, other)| {
             // 优先使用显式选中的真实入口。联接在前也不能挤掉它。
             let rank = |n: usize| (!same_path(&list[n], &actual[n]), n);
-            is_inside(&actual[i], other) || (rank(j) < rank(i) && same_path(&actual[i], other)
-                && identities[i].zip(identities[j]).is_none_or(|(a, b)| a == b))
+            rank(j) < rank(i) && same_path(&actual[i], other)
+                && identities[i].zip(identities[j]).is_none_or(|(a, b)| a == b)
         });
-        if !covered {
+        if duplicate { continue; }
+        if !actual.iter().any(|other| is_inside(&actual[i], other)) {
             kept.push(root.clone());
+        } else if protect_parents(&join(&actual[i], ""), &shared).0 == Some(Protect::Project)
+            // 已选项目本身就会比正文，下面的联接或子目录不能再多一个入口。
+            && !actual.iter().any(|other| is_inside(&actual[i], other)
+                && protect_parents(&join(other, ""), &shared).0 == Some(Protect::Project))
+        {
+            projects.push((root.clone(), actual[i].clone()));
         }
     }
     if kept.is_empty() {
         return Err("先添加要查的文件夹".into());
     }
-    Ok((kept, skipped))
+    Ok(Selection { roots: kept, skipped, projects })
 }
 
 // ---------- 清点 ----------
 
 struct RawFile {
+    compared: bool,
     dir: u32,
     name: String,
     size: u64,
@@ -220,6 +239,7 @@ fn list_dir(path: &str, rules: &Exclusions) -> Listing {
 
 #[derive(Default)]
 struct Tree {
+    project_docs: HashSet<u32>,
     dirs: Vec<DirRec>,
     // 入口上级只增加删除保护。实际目录决定内容是否参与比对，避免联接遮挡显式起点。
     aliases: Vec<(Option<Protect>, u32)>,
@@ -238,7 +258,7 @@ fn add_skips(list: &mut Vec<Skip>, stats: &mut Stats, new: Vec<Skip>) {
     list.extend(new.into_iter().take(room));
 }
 
-fn walk(roots: &[String], actual: &[String], volumes: &[Volume], rules: &Exclusions, ctl: &Control, prog: &Progress) -> Result<Tree, Failure> {
+fn walk(roots: &[String], actual: &[String], projects: &[(String, String)], volumes: &[Volume], rules: &Exclusions, ctl: &Control, prog: &Progress) -> Result<Tree, Failure> {
     let shared = SharedPlaces::load();
     let threads = if volumes.iter().any(|v| v.spinning) { 4 } else { 8 };
     let pool = rayon::ThreadPoolBuilder::new()
@@ -287,6 +307,15 @@ fn walk(roots: &[String], actual: &[String], volumes: &[Volume], rules: &Exclusi
                 dir.protect = stronger(dir.protect, listing.markers.protection());
             }
             let (root, protect, attributes) = (dir.root, dir.protect, dir.attributes);
+            if protect == Some(Protect::Project) && (dir.parent == NO_PARENT
+                || tree.project_docs.contains(&dir.parent)
+                || (!projects.is_empty() && {
+                    let real = join(&actual[index], path[roots[index].len()..].trim_start_matches('\\'));
+                    projects.iter().any(|(_, folder)| same_path(folder, &real))
+                }))
+            {
+                tree.project_docs.insert(id);
+            }
             tree.stats.folders += listing.folders.len() as u64;
             tree.stats.links += listing.links;
             tree.stats.excluded += listing.excluded;
@@ -302,7 +331,7 @@ fn walk(roots: &[String], actual: &[String], volumes: &[Volume], rules: &Exclusi
             for (name, size, mtime, ctime, attributes) in listing.files {
                 tree.stats.files += 1;
                 tree.stats.bytes += size;
-                tree.files.push(RawFile { dir: id, name, size, mtime, ctime, attributes });
+                tree.files.push(RawFile { dir: id, name, size, mtime, ctime, attributes, compared: false });
             }
             for (name, child_attrs) in listing.folders {
                 let child = tree.dirs.len() as u32;
@@ -499,14 +528,14 @@ fn exclusion_rules(roots: &[String], exclude: &[String]) -> Exclusions {
 
 pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) -> Result<Snapshot, Failure> {
     let rules = exclusion_rules(&request.roots, &request.exclude);
-    let (roots, skipped) = select_roots(request.mode, &request.roots, &rules).map_err(Failure::Message)?;
+    let Selection { roots, skipped, projects } = select_roots(request.mode, &request.roots, &rules).map_err(Failure::Message)?;
     let compare = request.mode == Mode::Compare;
     let actual_roots = roots.iter().map(|r| winfs::resolved(r).map_err(|_| Failure::Message(format!("找不到实际目录：{r}"))))
         .collect::<Result<Vec<_>, _>>()?;
     let volumes: Vec<Volume> = roots.iter().map(|r| winfs::volume_of(r)).collect();
 
     prog.start(Phase::Listing, 0, 0);
-    let mut tree = walk(&roots, &actual_roots, &volumes, &rules, ctl, prog)?;
+    let mut tree = walk(&roots, &actual_roots, &projects, &volumes, &rules, ctl, prog)?;
     tree.stats.excluded += skipped;
 
     // 大小独一无二的文件不可能有重复；对比时还要求两边都有这个大小
@@ -748,7 +777,7 @@ fn find_similar(
         // 明确选入项目内部的资料目录时仍比较正文，保护标记和手动选择规则保持不变。
         let private = dir.protect == Some(Protect::AppData)
             || kind == Kind::Document && dir.protect == Some(Protect::Project)
-                && tree.dirs[dir.root as usize].protect != Some(Protect::Project)
+                && !tree.project_docs.contains(&f.dir)
             // 装好的程序不是安装包
             || kind == Kind::Setup && !matches!(dir.protect, None | Some(Protect::Portable));
         if private {
@@ -869,6 +898,9 @@ fn find_similar(
     let mut id_of: HashMap<u32, u32> = HashMap::new();
     for at in wanted {
         let Some(look) = &found.seen[at as usize] else { continue };
+        for &member in &members[at as usize] {
+            tree.files[member as usize].compared = true;
+        }
         let id = match content_of.get(&list[at as usize].file) {
             Some(&id) => id,
             None => {
@@ -966,6 +998,7 @@ fn assemble(request: &Request, roots: Vec<String>, actual_roots: Vec<String>, mu
             tree.stats.sides[dirs[dir as usize].root as usize].streams += 1;
         }
         files.push(FileRec {
+            compared: file.compared,
             identity,
             ea,
             streams,

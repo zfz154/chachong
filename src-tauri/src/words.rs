@@ -160,18 +160,48 @@ fn word_part(xml: &[u8], out: &mut String) -> Option<()> {
     let mut cells = Vec::new();
     let mut math = false;
     let mut checkbox = None;
+    // 仅保留当前文字段直接指定的、有语义的格式。相邻同格式文字段合并标记。
+    let (mut strike, mut script) = (false, "");
+    let mut style = (false, "");
+    let change_style = |out: &mut String, old: &mut (bool, &str), new: (bool, &'static str)| {
+        if *old == new { return; }
+        if !old.1.is_empty() { out.push(')'); }
+        if old.0 { out.push_str("~~"); }
+        if new.0 { out.push_str("~~"); }
+        out.push_str(new.1);
+        *old = new;
+    };
     loop {
         let event = reader.read_event().ok()?;
         if let Event::Start(e) | Event::Empty(e) = &event {
             if fallback == 0 {
                 match e.local_name().as_ref() {
+                    "r" => { strike = false; script = ""; }
+                    "strike" | "dstrike" => {
+                        strike = e.attributes().flatten().find(|a| a.key.local_name().as_ref() == "val")
+                            .is_none_or(|a| !matches!(a.value.as_ref(), "0" | "false" | "off"));
+                    }
+                    "vertAlign" => {
+                        if let Some(a) = e.attributes().flatten().find(|a| a.key.local_name().as_ref() == "val") {
+                            script = match a.value.as_ref() {
+                                "superscript" => "^(",
+                                "subscript" => "_(",
+                                _ => "",
+                            };
+                        }
+                    }
+                    "t" if matches!(&event, Event::Start(_)) => change_style(out, &mut style, (strike, script)),
+                    "tab" | "br" | "cr" | "p" | "oMath" | "sym" => change_style(out, &mut style, (false, "")),
                     "gridSpan" if !cells.is_empty() => {
                         // 横向合并占用多个网格列。Word 表格最多 63 列。
                         if let Some(n) = e.attributes().flatten().find(|a| a.key.local_name().as_ref() == "val") {
                             *cells.last_mut()? = n.value.parse::<usize>().ok()?.clamp(1, 63);
                         }
                     }
-                    "checkBox" => checkbox = Some((false, None)),
+                    "checkBox" => {
+                        change_style(out, &mut style, (false, ""));
+                        checkbox = Some((false, None));
+                    }
                     "checked" | "default" if checkbox.is_some() => {
                         let on = e.attributes().flatten().find(|a| a.key.local_name().as_ref() == "val")
                             .is_none_or(|a| !matches!(a.value.as_ref(), "0" | "false" | "off"));
@@ -228,7 +258,10 @@ fn word_part(xml: &[u8], out: &mut String) -> Option<()> {
                     let (initial, checked) = checkbox.take()?;
                     out.push(if checked.unwrap_or(initial) { '☑' } else { '☐' });
                 }
-                "p" if fallback == 0 => out.push(if cells.is_empty() { '\n' } else { ' ' }),
+                "p" if fallback == 0 => {
+                    change_style(out, &mut style, (false, ""));
+                    out.push(if cells.is_empty() { '\n' } else { ' ' });
+                }
                 "tc" if fallback == 0 => {
                     if out.ends_with(' ') { out.pop(); }
                     out.extend(std::iter::repeat_n('\t', cells.pop()?));
@@ -445,7 +478,7 @@ fn formula_brackets(text: &str) -> Vec<usize> {
     let mut stack = Vec::new();
     let mut brackets = Vec::new();
     let mut operator = false;
-    if !text.contains(['(', '（']) { return brackets; }
+    if !text.contains(['(', '（', '[', '［']) { return brackets; }
     for (i, c) in text.char_indices() {
         if matches!(c, '\n' | '\t' | '|') {
             stack.clear();
@@ -453,18 +486,19 @@ fn formula_brackets(text: &str) -> Vec<usize> {
             continue;
         }
         if c.is_whitespace() { continue; }
-        let op = |v: char| "+-−±×÷*/^_=√".contains(half_width(v));
+        let op = |v: char| "+-−±×÷*/^_=√·⋅∧∨∈∉".contains(half_width(v));
         match half_width(c) {
-            '(' => stack.push((i, operator)),
-            ')' => {
-                if let Some((start, has_op)) = stack.pop() {
+            open @ ('(' | '[') => stack.push((i, operator, open)),
+            close @ (')' | ']') => {
+                if let Some((start, has_op, open)) = stack.pop() {
+                    if (open == '(') != (close == ')') { continue; }
                     if has_op || text[i + c.len_utf8()..].trim_start_matches(|v: char| v == ' ' || v == '\u{3000}').starts_with(op) {
                         brackets.extend([start, i]);
                     }
                 }
             }
             v if op(v) => {
-                if let Some((_, has_op)) = stack.last_mut() { *has_op = true; }
+                if let Some((_, has_op, _)) = stack.last_mut() { *has_op = true; }
             }
             _ => {}
         }
@@ -490,8 +524,7 @@ fn end_row(row: &mut [Token], line: &str, offset: usize) {
         return;
     };
     last.table_end = true;
-    // 空列和只写了占位符的列都可能改变付款方。把列号计入原词，不虚增“独有字词”。
-    if !line.split(separator).any(|s| !s.chars().any(char::is_alphanumeric)) { return; }
+    // 即使每列都有内容，移动分隔符也会改变付款方。把列号计入原词，不虚增“独有字词”。
     let mut tokens = row.iter_mut().peekable();
     for (column, cell) in line.split(separator).enumerate() {
         let end = start + cell.len();
@@ -543,11 +576,11 @@ pub fn tokens(text: &str) -> Vec<Token> {
         let next_number = || text[end as usize..].chars().next().is_some_and(char::is_numeric);
         let after_number = open && text[..at].chars().next_back().is_some_and(char::is_numeric);
         // 比较符、选框、算式运算符具有独立语义，即使后面接的是变量或负号。
-        let symbol = "☑☒☐□■✓✔✅✗✘○●◯◉◎🔘√×÷℃℉°′″≦≧≈≡≮≯∶".contains(c)
+        let symbol = "☑☒☐□■✓✔✅✗✘○●◯◉◎🔘√×÷℃℉°′″≦≧≈≡≮≯∶→←↔⇒⇐⇔∧∨∈∉⎓~·⋅".contains(c)
             || brackets.next_if_eq(&at).is_some()
-            || "/*^".contains(c) && text[..at].trim_end_matches(horizontal).ends_with(|n: char| n.is_alphanumeric() || ")）".contains(n))
-                && text[end as usize..].trim_start_matches(horizontal).starts_with(|n: char| n.is_alphanumeric() || "+-−±(（".contains(n))
-            || c == '_' && text[..at].ends_with(')') && text[end as usize..].starts_with('(')
+            || "/*^".contains(c) && text[..at].trim_end_matches(horizontal).ends_with(|n: char| n.is_alphanumeric() || ")]）］".contains(n))
+                && text[end as usize..].trim_start_matches(horizontal).starts_with(|n: char| n.is_alphanumeric() || "+-−±(（[［√".contains(n))
+            || matches!(c, '_' | '^') && text[end as usize..].starts_with('(')
             || "%‰‱".contains(c) && text[..at].trim_end_matches(horizontal).ends_with(|v| "零〇一二三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟".contains(v))
             || matches!(c, '\u{e000}'..='\u{f8ff}');
         let sign = "+-±≤≥≠<>=¥$€£∠(".contains(c) && {
@@ -558,7 +591,7 @@ pub fn tokens(text: &str) -> Vec<Token> {
             "≤≥≠<>=".contains(c)
                 || decimal(value)
                 || next.is_some_and(|n| n.is_numeric() || "+-−±¥￥$€£".contains(n)
-                    || "+-±∠".contains(c) && (n.is_alphabetic() || n == '('))
+                    || "+-±∠".contains(c) && (n.is_alphabetic() || "([√".contains(n)))
                 || "¥$€£".contains(c) && after_number
         };
         let separator = (c == '.' || c == ',' && after_number) && next_number();
@@ -675,8 +708,40 @@ mod tests {
     }
 
     #[test]
+    fn column_changes_are_detected_without_empty_cells() {
+        for sep in ["\t", " | "] {
+            for (first, second, n) in [("采购、运输\t安装", "采购\t运输、安装", 2),
+                ("1000元、3000元\t5000元", "1000元\t3000元、5000元", 2)] {
+                let row = |s: &str| format!("分工{sep}{}", s.replace('\t', sep));
+                let d = crate::difference::compare(row(first), row(second));
+                assert_eq!((d.a.only, d.b.only), (n, n));
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_run_properties_survive_extraction_and_reset() {
+        let read = |prop| {
+            let xml = format!("<w:p><w:r><w:t>I</w:t></w:r><w:r><w:rPr>{prop}</w:rPr><w:t>2</w:t></w:r><w:r><w:t>=20A</w:t></w:r></w:p>");
+            let mut out = String::new();
+            word_part(xml.as_bytes(), &mut out).unwrap();
+            out
+        };
+        let up = read("<w:vertAlign w:val='superscript'/>");
+        let down = read("<w:vertAlign w:val='subscript'/>");
+        assert_eq!(up, "I^(2)=20A\n");
+        assert_eq!(down, "I_(2)=20A\n");
+        assert!(!crate::difference::compare(up, down).places.is_empty());
+        assert_eq!(read("<w:strike/>"), "I~~2~~=20A\n");
+        assert_eq!(read("<w:strike w:val='false'/>"), read(""));
+    }
+
+    #[test]
     fn unit_headers_grouping_and_choices_keep_their_meaning() {
         for (x, y) in [
+            ("[材料费+运费]×3", "材料费+运费×3"), ("费用×［1-税率］", "费用×1-税率"),
+            ("U=10/√3", "U=10√3"), ("甲方→乙方", "甲方←乙方"), ("A∧B", "A∨B"),
+            ("U∈[0,10]", "U∉[0,10]"), ("220V⎓", "220V~"), ("U·I", "U I"),
             ("额定容量（MVA）", "额定容量（mVA）"), ("元/MWh", "元/mWh"), ("绝缘电阻 MΩ", "绝缘电阻 mΩ"),
             ("I=U/(R+X)", "I=U/R+X"), ("基价-（运费+保费）", "基价+（运费+保费）"),
             ("（基价+运费）×税率", "基价+运费×税率"), ("3500-。", "3500。"),

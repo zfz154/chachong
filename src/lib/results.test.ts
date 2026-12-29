@@ -102,6 +102,15 @@ test("连续空格按路径原样搜索，隐藏的勾选不进入方案", () =>
   }
 });
 
+test("完整路径能区分有无尾空格和尾空格数量", () => {
+  const g = group([0, 1, 2].map((n) => item(n, true, "copy" + " ".repeat(n))));
+  for (const n of [0, 1, 2]) {
+    const text = "D:\\项目 资料\\copy" + " ".repeat(n);
+    const visible = r.visibleGroups(result([g], ["D:\\项目 资料"]), { ...r.NO_FILTER, text });
+    assert.deepEqual(r.tally(visible, new Set([0, 1, 2])).keys, [n]);
+  }
+});
+
 test("一组里总有一份勾不上", () => {
   const g = group([item(2, false), item(4, true), item(6, true)]);
   const ticks = r.applyDefaults([g], new Set());
@@ -319,6 +328,11 @@ test("安装包确认按实际保留件判断，缺少核对结果时不能声�
     assert.equal(r.losing("setups", groups, keys, keepers, items), risk);
   }
   assert.equal(groups[0].items[1].setup?.age, "older");
+  const machine_warning = "启动程序架构不同（x64，保留件 ARM64），请核对安装目标";
+  const keepers = { 2: 3 };
+  const checked = r.plannedItems(groups, keys, keepers, { setup_checks: { 2: { ...setup, machine_warning } } });
+  assert.equal(r.losing("setups", groups, keys, keepers, checked), 1);
+  assert.ok(r.setupNotes(checked[0].setup!).some((note) => note.lost && note.text === machine_warning));
 });
 
 test("视频片段时间覆盖完整也要显示实际保留件的轨道警告", () => {

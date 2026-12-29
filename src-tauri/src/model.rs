@@ -7,7 +7,7 @@ use crate::winfs::{join, Reason};
 /// 没有上级文件夹（扫描的起点）
 pub const NO_PARENT: u32 = u32::MAX;
 /// 快照格式版本，结构有不兼容的改动时加一
-pub const SNAPSHOT_VERSION: u32 = 8;
+pub const SNAPSHOT_VERSION: u32 = 9;
 
 pub type Hash = [u8; 32];
 
@@ -65,6 +65,9 @@ pub struct FileRec {
     #[serde(default)]
     pub attributes: u32,
     pub content: u32,
+    /// 路径本身参与过相似检查。相同内容的其他名字不能代替它取得资格。
+    #[serde(default)]
+    pub compared: bool,
     /// 硬链接的个数，1 表示普通文件
     pub links: u32,
     /// 编号相同就是同一份数据的不同名字
@@ -116,6 +119,9 @@ pub struct Media {
     pub unverified_frames: bool,
     #[serde(default)]
     pub resolution: Option<Hash>,
+    /// 浮点原图转为显示像素前的数值摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float_pixels: Option<Hash>,
     /// 独立的静态封面也占一页。动画每帧停留时间以毫秒计。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frame_ms: Vec<u32>,
@@ -208,6 +214,11 @@ pub struct Song {
     /// 实际分析轨的左右差分信号。单声道和左右声道相同的文件不含此项。
     #[serde(default)]
     pub side_signal: Option<Hash>,
+    /// 超过双声道或布局未知时，另核对未混音的整轨解码数据。
+    #[serde(default)]
+    pub multichannel: bool,
+    #[serde(default)]
+    pub channel_hash: Option<Hash>,
 }
 
 /// 短的那首 a 和长的那首 b 有很多一样的
@@ -221,11 +232,17 @@ pub struct Twin {
     pub share: f32,
     /// a、b 各有几秒是对方没有的
     pub gone: (f32, f32),
+    /// 只在校正两份的播放速度后才对得上。
+    #[serde(default)]
+    pub speed_adjusted: bool,
 }
 
 /// 从安装包里和文件名上认出来的
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Setup {
+    /// PE 的启动程序架构，只用于提醒，未必等于安装目标。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<u16>,
     /// 文件里写的软件名，给人看的
     pub name: String,
     pub version: String,

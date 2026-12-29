@@ -69,18 +69,25 @@ export const NO_FILTER: Filter = { category: "files", text: "", kind: "all", min
 export function visibleGroups(result: Result, f: Filter): Group[] {
   // 单个空格分隔关键词。连续空格是文件名的一部分，整段按原样查找。
   const query = pathCase(f.text);
-  const words = query.includes("  ") ? [query] : query.split(/\s+/).filter(Boolean);
+  const absolute = /^(?:[a-z]:\\|\\\\)/.test(query);
+  const words = absolute || query.includes("  ") ? [query] : query.split(/\s+/).filter(Boolean);
   const dirs = words.length ? result.dirs.map(pathCase) : [];
   if (f.category === "skips") return [];
+  const groups = groupsOf(result, f.category);
+  // 粘贴完整路径时，末尾空格也是名字的一部分。仍支持用目录或半截路径搜索。
+  const exactPath = (i: Item) => fullPath(dirs[i.dir], pathCase(i.name)) === query;
+  const exact = absolute && (query.endsWith(" ") || groups.some((g) =>
+    g.items.some(exactPath) || g.related?.some((r) => exactPath(r.item))));
   const kind = f.category === "files" ? f.kind : "all";
   const matches = (i: Item) => {
     if (i.size < f.minSize || (kind !== "all" && kindOf(i.name) !== kind)) return false;
     if (!words.length) return true;
+    if (exact) return exactPath(i);
     const path = fullPath(dirs[i.dir], pathCase(i.name));
     return words.every((w) => path.includes(w));
   };
   const shown: Group[] = [];
-  for (const g of groupsOf(result, f.category)) {
+  for (const g of groups) {
     if (!words.length && !f.minSize && kind === "all") {
       shown.push(g);
       continue;
@@ -376,6 +383,7 @@ const AGES = { older: "比保留的旧", same: "版本相同，文件不同", ne
 export function setupNotes(setup: NonNullable<Item["setup"]>): Note[] {
   const notes: Note[] = [{ text: AGES[setup.age], lost: setup.age === "newer" || setup.age === "unknown" }];
   if (setup.major) notes.push({ text: "主版本不同，可能要一起留着", lost: true });
+  if (setup.machine_warning) notes.push({ text: setup.machine_warning, lost: true });
   if (setup.renamed) notes.push({ text: "文件名不一样", lost: false });
   return notes;
 }
@@ -467,7 +475,7 @@ export function plannedItems(groups: Group[], keys: Ticks, keepers: Plan["keeper
       }
       if ((item.clip || keeper.clip) && checks?.clip_warnings) warning = checks.clip_warnings[item.key];
       // 安装包的列表标记只针对默认保留件。拿不到当前核对信息就按未知处理。
-      const setup = item.setup && (checks?.setup_checks?.[item.key] ?? { ...item.setup, age: "unknown" as const, major: false, renamed: false });
+      const setup = item.setup && (checks?.setup_checks?.[item.key] ?? { ...item.setup, age: "unknown" as const, major: false, renamed: false, machine_warning: undefined });
       items.push({ ...item, keeper, setup, media_warning: warning });
     }
   }

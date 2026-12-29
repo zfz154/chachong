@@ -663,7 +663,7 @@ mod tests {
         snap.pairs.push(Pair { a, b, score: 99.0, differing_frames: 0, missing: None });
         snap.ai.push(Alike { a, b, score: 99.0, first_inside: false,
             place: crate::fit::Place { w: 0.7, h: 0.7, x: 0.1, y: 0.2, turns: 2, mirrored: true } });
-        snap.songs.push(Twin { a, b, score: 100.0, share: 100.0, gone: (26.0, 0.0) });
+        snap.songs.push(Twin { a, b, score: 100.0, share: 100.0, gone: (26.0, 0.0), speed_adjusted: false });
         for action in [Action::Recycle, Action::Delete] {
             for (victim, keeper) in [(full, crop), (crop, full)] {
                 let plan = remove::plan_similar(&snap, std::slice::from_ref(&group), &[victim], action);

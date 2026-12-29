@@ -6,7 +6,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
 
 use quick_xml::events::Event;
@@ -43,6 +43,34 @@ pub struct Written {
 }
 
 // ---------- 读文件里写的 ----------
+
+// 只读 DOS 头和 PE 签名后的 Machine。不能用启动程序的架构推定它实际安装的内容。
+fn pe_machine(mut file: impl Read + Seek) -> Option<u16> {
+    let mut dos = [0; 64];
+    file.rewind().ok()?;
+    file.read_exact(&mut dos).ok()?;
+    if &dos[..2] != b"MZ" { return None; }
+    let off = u32::from_le_bytes(dos[60..64].try_into().ok()?);
+    if off < 64 { return None; }
+    file.seek(SeekFrom::Start(off.into())).ok()?;
+    let mut pe = [0; 6];
+    file.read_exact(&mut pe).ok()?;
+    let machine = u16::from_le_bytes([pe[4], pe[5]]);
+    (&pe[..4] == b"PE\0\0" && machine != 0).then_some(machine)
+}
+
+pub(crate) fn machine_warning(item: &Setup, kept: &Setup) -> Option<String> {
+    let (a, b) = (item.machine?, kept.machine?);
+    let label = |code| match code {
+        0x014c => "x86".to_string(),
+        0x8664 => "x64".to_string(),
+        0xaa64 => "ARM64".to_string(),
+        0xa641 => "ARM64EC".to_string(),
+        0x01c4 => "ARM".to_string(),
+        other => format!("0x{other:04X}"),
+    };
+    (a != b).then(|| format!("启动程序架构不同（{}，保留件 {}），请核对安装目标", label(a), label(b)))
+}
 
 fn version_info(path: &str) -> Option<Written> {
     let path = HSTRING::from(winfs::verbatim(path).as_os_str());
@@ -192,22 +220,35 @@ fn take_variants(text: &mut String) -> Vec<String> {
     // 独立词可位于版本号前后，也可只出现在安装说明。不要把 Product、HomeWise 拆开。
     for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
         if matches!(word, "home" | "pro" | "professional" | "enterprise" | "education" | "standard" | "lite"
+            | "server" | "client" | "driver" | "sdk" | "full" | "patch"
+            | "english" | "japanese" | "chinese" | "french" | "german" | "spanish" | "korean" | "russian"
             | "linux" | "arm") {
             out.push(word.to_string());
         }
     }
     // 语言包名称常带地区后缀。只读取独立的语言-地区标志。
-    for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+    for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
         let mut previous = "";
-        for piece in word.split('-') {
+        for piece in word.split(['-', '_']) {
             if matches!(previous, "zh" | "en" | "ja" | "ko" | "fr" | "de" | "es" | "ru" | "pt" | "it")
-                && piece.len() == 2 && piece.bytes().all(|b| b.is_ascii_alphabetic()) {
+                && (piece.len() == 2 || matches!(piece, "hans" | "hant")) && piece.bytes().all(|b| b.is_ascii_alphabetic()) {
                 out.push(format!("{previous}-{piece}"));
             }
             previous = piece;
         }
     }
     out
+}
+
+/// 点分版本号后的 +metadata 不参与版本排序，产品名中的 C++ 等文字则原样保留。
+fn without_build(text: &str) -> &str {
+    for (at, _) in text.match_indices('+') {
+        let prefix = &text[..at];
+        if prefix.ends_with(|c: char| c.is_ascii_digit()) && !dotted(prefix).is_empty() {
+            return prefix;
+        }
+    }
+    text
 }
 
 /// 文字里最长的一串“3.11.0”，没有就是空的
@@ -270,6 +311,7 @@ fn stage_base(text: &str) -> String {
 
 /// 阶段号不是修订号。1.2.3-beta2 的基础版本是 1.2.3，不能算作 1.2.3.2。
 fn version_numbers(version: &str) -> Vec<u64> {
+    let version = without_build(version);
     let lower = version.to_ascii_lowercase();
     let base = stage_base(&lower);
     if preview(&lower, &base).is_some() { numbers(&base) } else { numbers(version) }
@@ -341,13 +383,15 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
     };
     variants.push(family.to_string());
 
+    let stem_text = without_build(&stem_text);
+    let product_text = without_build(&product_text);
     let company = bare(&w.company.to_lowercase());
-    let titled = known(&bare_title(&product_text));
+    let titled = known(&bare_title(product_text));
     let product = titled.clone().or_else(|| known(&bare_title(&about_text)));
     let installs = ["setup", "install", "安装"].iter().any(|s| lower.contains(s) || w.about.to_lowercase().contains(s) || w.product.to_lowercase().contains(s)) || family != "exe";
-    let title = stage_base(&product_text);
-    let from_name = stage_base(&stem_text);
-    let digits = if !from_name.is_empty() && !from_name.contains('.') { numbers(&from_name) } else { numbers(&stem_text) };
+    let title = stage_base(product_text);
+    let from_name = stage_base(stem_text);
+    let digits = if !from_name.is_empty() && !from_name.contains('.') { numbers(&from_name) } else { numbers(stem_text) };
     let inside = Some(w.version.replace(", ", ".")).filter(|v| numbers(v).iter().any(|n| *n > 0)).unwrap_or_default();
     let internal = version_numbers(&inside);
     let shown = |v: &str| v.split([' ', '+']).next().unwrap_or("").chars().take(24).collect::<String>();
@@ -356,8 +400,8 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
     } else if !inside.is_empty() { shown(&inside) } else { from_name.clone() };
     // 资源经常只给四段数字，1.2.3.0 与文件名 1.2.3 的阶段信息可以合并。
     let base = version_numbers(&version);
-    let lower_inside = inside.to_ascii_lowercase();
-    for (source, number) in [(&lower_inside, stage_base(&lower_inside)), (&product_text, title.clone()), (&stem_text, from_name.clone())] {
+    let lower_inside = without_build(&inside).to_ascii_lowercase();
+    for (source, number) in [(lower_inside.as_str(), stage_base(&lower_inside)), (product_text, title.clone()), (stem_text, from_name.clone())] {
         if numbers(&number) != base { continue; }
         if let Some((_, _, suffix)) = preview(source, &number) {
             let preferred = stage_base(&version.to_ascii_lowercase());
@@ -366,9 +410,10 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
         }
     }
     Setup {
+        machine: None,
         name: if titled.is_some() { w.product.clone() } else if product.is_some() { w.about.clone() } else { String::new() },
         product: product.map(|p| format!("{company}/{p}")),
-        stem: known(&bare(&stem_text)),
+        stem: known(&bare(stem_text)),
         variant: variants.join(" "),
         installs,
         version_code: None,
@@ -653,7 +698,8 @@ fn examine(c: &Candidate, ctl: &Control) -> Result<(Note, HandleInfo), ReadFail>
         "msi" => msi_info(&c.path),
         _ => None,
     };
-    let setup = package_info(&file, &extension(name)).unwrap_or_else(|| recognize(name, written.as_ref()));
+    let mut setup = package_info(&file, &extension(name)).unwrap_or_else(|| recognize(name, written.as_ref()));
+    if extension(name) == "exe" { setup.machine = pe_machine(&file); }
     let after = handle_info(&file)?;
     if after.size != info.size || after.mtime != info.mtime {
         return Err(ReadFail::Reason(Reason::Changed));
@@ -837,9 +883,49 @@ mod tests {
     }
 
     #[test]
+    fn build_metadata_cannot_promote_a_previous_version() {
+        let release = by_name("GridDeskSetup-1.2.4.exe");
+        for build in ["build.1.3.5", "build.2.3.5", "20261229.2", "ci.2.4.9.1"] {
+            let version = format!("1.2.3+{build}");
+            for old in [by_name(&format!("GridDeskSetup-{version}.exe")),
+                recognize("GridDeskSetup.exe", Some(&w("GridDesk", "Setup", &version)))] {
+                assert_eq!(old.version, "1.2.3");
+                assert!(same(&old, &release));
+                assert!(!other_major(&old, &release));
+            }
+            assert_eq!(newer(&by_name(&format!("GridDeskSetup-{version}.exe")), &release), Some(Ordering::Less));
+        }
+    }
+
+    #[test]
+    fn pe_headers_are_advisory_and_never_executed() {
+        let mut bytes = [0u8; 70];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60] = 64;
+        bytes[64..].copy_from_slice(b"PE\0\0\x64\x86");
+        for n in 0..70 { assert_eq!(pe_machine(std::io::Cursor::new(&bytes[..n])), None); }
+        let mut a = by_name("GridSetup-1.2.exe");
+        a.machine = pe_machine(std::io::Cursor::new(bytes));
+        assert_eq!(a.machine, Some(0x8664));
+        let mut b = by_name("GridSetup-1.3.exe");
+        assert!(machine_warning(&a, &b).is_none());
+        b.machine = a.machine;
+        assert!(machine_warning(&a, &b).is_none());
+        b.machine = Some(0xaa64);
+        assert!(same(&a, &b));
+        let msg = machine_warning(&a, &b).unwrap();
+        assert!(msg.contains("x64") && msg.contains("ARM64"));
+    }
+
+    #[test]
     fn file_description_and_attached_architecture_identify_the_package() {
         let setup = |arch| recognize("GridDeskSetup.exe", Some(&w("GridDesk", &format!("Setup {arch}"), "1.2.3")));
         assert!(!same(&setup("X86"), &setup("X64")));
+        for (a, b) in [("Server", "Client"), ("Driver", "SDK"), ("Full", "Patch"),
+            ("zh_CN", "en_US"), ("zh-Hans", "zh-Hant"), ("English", "Japanese")] {
+            assert!(!same(&setup(a), &setup(b)), "{a} {b}");
+        }
+        assert!(same(&setup("zh_CN"), &setup("zh-CN")));
         for suffix in ["Enterprise", "Lite", "zh-CN"] {
             let app = |arch| by_name(&format!("GridDeskSetup-{arch}{suffix}-1.2.exe"));
             assert!(!same(&app("x86"), &app("x64")));

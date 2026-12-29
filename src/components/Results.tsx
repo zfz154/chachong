@@ -139,7 +139,7 @@ function Summary({ result, tab }: { result: Result; tab: Tab }) {
           )}
           {tab === "songs" && (
             <p className="callout">
-              先听第一条音轨，无法识别时补听默认音轨。其他音轨请另行核对。变过速的和不到 20 秒的找不到。这里都不自动勾选。
+              先听第一条音轨，无法识别时补听默认音轨。请核对其他音轨及多声道内容。约 1% 的匀速变化可尝试识别，其他变速可能漏查。不到 20 秒的不比较。这里都不自动勾选。
             </p>
           )}
           {tab === "setups" && (
@@ -149,7 +149,7 @@ function Summary({ result, tab }: { result: Result; tab: Tab }) {
           )}
           {tab === "clips" && (
             <p className="callout">
-              先靠声音找位置，再核对画面。没有声音的、换过配音的、不到 8 秒的找不到{s.silent > 0 && `（这次有 ${count(s.silent)} 个没能识别出有效声音）`}。这里都不自动勾选，点小图并排看过再决定。
+              用首轨和默认音轨定位，再抽样核对画面。两段均不超过 60 秒且各不超过 1,800 帧时补查逐帧缩略图。短暂变化仍可能漏查。没有声音的、换过配音的、不到 8 秒的找不到{s.silent > 0 && `（这次有 ${count(s.silent)} 个没能识别出有效声音）`}。这里都不自动勾选。
             </p>
           )}
           {groups.length > 0 && tab === "images" && <p className="callout">相似度不能证明文字或金额一致。请放大核对截图、签章和标记，多帧或多页图片可以逐页查看。</p>}

@@ -341,10 +341,26 @@ fn parse_song(text: &str, size: u64, track: u32) -> Option<Song> {
     let written = stream.split(',').find_map(|p| p.trim().split_once(" kb/s")?.0.parse::<f32>().ok());
     let kbps = written.unwrap_or(if seconds > 0.0 { size as f32 * 8.0 / seconds / 1000.0 } else { 0.0 });
     let lossless = codec.starts_with("pcm_") || codec.starts_with("dsd_") || ["flac", "alac", "ape", "wavpack", "tta", "tak", "wmalossless", "mlp", "truehd"].contains(&codec.as_str());
-    Some(Song { seconds, kbps, codec, lossless, tracks, track, default_track, side_signal: None })
+    let layout = stream.split_once(" Hz, ").and_then(|(_, rest)| rest.split(',').next());
+    let multichannel = !matches!(layout, Some("mono" | "stereo" | "1 channels" | "2 channels"));
+    Some(Song { seconds, kbps, codec, lossless, tracks, track, default_track, side_signal: None, multichannel, channel_hash: None })
+}
+
+/// 不下混或重采样。整轨校验含声道布局、采样率和各声道，可发现立体声下混时丢弃的低频声道。
+pub(crate) fn channel_hash(path: &str, track: u32, ctl: &Control) -> Result<Option<crate::model::Hash>, VideoFail> {
+    let mut data = Vec::new();
+    let args = ["-map", &format!("0:a:{track}"), "-c:a", "pcm_f64le", "-f", "streamhash", "-hash", "sha256", "-"];
+    let (_, ok, err) = stream(path, &["-vn", "-sn", "-xerror"], &args, ctl, &mut |bytes| data.extend_from_slice(bytes))?;
+    let complete = String::from_utf8_lossy(&data).lines().any(|l| l.starts_with("0,")
+        && l.rsplit_once(',').is_some_and(|(_, digest)| digest.trim().len() == 64));
+    Ok((ok && err.is_empty() && complete).then(|| *blake3::hash(&data).as_bytes()))
 }
 
 fn parse(text: &str, size: u64) -> Option<Media> {
+    fn tag(hash: &mut blake3::Hasher, track: u32, name: &str, value: &str) {
+        hash.update(&track.to_le_bytes()).update(name.as_bytes()).update(&[0]);
+        hash.update(&value.len().to_le_bytes()).update(value.as_bytes());
+    }
     let mut seconds = None;
     let mut media: Option<Media> = None;
     let (mut audio, mut subtitles) = (Vec::new(), Vec::new());
@@ -352,10 +368,17 @@ fn parse(text: &str, size: u64) -> Option<Media> {
     let mut attachments = false;
     let mut chapters = false;
     let mut inside = false;
-    let mut titles = blake3::Hasher::new();
+    let mut notes = blake3::Hasher::new();
+    let mut continuation = false;
     let mut playback = blake3::Hasher::new();
     let mut track = 0u32;
     for line in text.lines().map(str::trim) {
+        // FFmpeg 对多行批注的续行只输出冒号与正文。
+        if continuation && line.starts_with(':') {
+            tag(&mut notes, track, "", &line[1..]);
+            continue;
+        }
+        continuation = false;
         if let Some(rest) = line.strip_prefix("Duration: ") {
             let mut total = 0.0;
             for part in rest.split(',').next()?.split(':') {
@@ -387,17 +410,28 @@ fn parse(text: &str, size: u64) -> Option<Media> {
             video_tracks += u32::from(is_video);
             inside = media.is_none() && is_video;
             if inside {
-                media = Some(parse_stream(line.split_once(": Video: ")?.1)?);
+                let (id, stream) = line.split_once(": Video: ")?;
+                let lang = language(id);
+                if lang != "und" { tag(&mut notes, track, "language", &lang); }
+                media = Some(parse_stream(stream)?);
             }
-        } else if let Some((_, title)) = line.split_once(':').filter(|(key, _)| key.trim().eq_ignore_ascii_case("title")) {
-            titles.update(&track.to_le_bytes()).update(title.as_bytes());
-        } else if inside && line.to_ascii_lowercase().contains("alpha_mode") && line.ends_with('1') {
+        } else if inside && line.split_once(':').is_some_and(|(k,v)| k.trim().eq_ignore_ascii_case("alpha_mode") && v.trim() == "1") {
             media.as_mut()?.video_alpha = true;
-        } else if inside && line.contains("rotation of ") {
+        } else if inside && line.starts_with("displaymatrix:") && line.contains("rotation of ") {
             let angle: f64 = line.split("rotation of ").nth(1)?.split_whitespace().next()?.parse().ok()?;
             if (angle.abs() - 90.0).abs() < 1.0 || (angle.abs() - 270.0).abs() < 1.0 {
                 let m = media.as_mut()?;
                 std::mem::swap(&mut m.width, &mut m.height);
+            }
+        } else if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_ascii_lowercase();
+            match name.as_str() {
+                "stereo_mode" | "stereo 3d" if inside => tag(&mut playback, track, &name, value.trim()),
+                "title" | "description" | "comment" | "artist" | "author" | "copyright" | "creation_time" | "date" => {
+                    tag(&mut notes, track, &name, value.trim());
+                    continuation = true;
+                }
+                _ => {}
             }
         }
     }
@@ -409,7 +443,7 @@ fn parse(text: &str, size: u64) -> Option<Media> {
     media.attachments = attachments;
     media.chapters = chapters;
     if playback.count() > 0 { media.playback = Some(*playback.finalize().as_bytes()); }
-    if titles.count() > 0 { media.annotation = Some(*titles.finalize().as_bytes()); }
+    if notes.count() > 0 { media.annotation = Some(*notes.finalize().as_bytes()); }
     media.seconds = seconds as f32;
     media.kbps = (size as f64 * 8.0 / seconds / 1000.0) as f32;
     Some(media)
@@ -483,6 +517,35 @@ pub(crate) fn overview(path: &str, ctl: &Control) -> Result<Overview, VideoFail>
     }
     if frames.len() != decoded.out.len() / FRAME_BYTES { return Err(VideoFail::Unreadable); }
     Ok(Overview { pixels: decoded.out, frames })
+}
+
+/// 从已定位的片段中扣掉明显不同的帧。按时间戳对齐，给声音定位及重编码保留少量误差。
+pub(crate) fn clip_frames(short: &Overview, long: &Overview, parts: &[crate::model::Part]) -> Vec<crate::model::Part> {
+    use crate::model::Part;
+    let mut matched = Vec::new();
+    for p in parts {
+        let end = p.from + p.seconds;
+        let mut start = p.from;
+        let section = |from: f32, to: f32| Part { from, at: p.at + (from - p.from), seconds: to - from };
+        for (i, &(time, duration, _)) in short.frames.iter().enumerate() {
+            let from = time as f32 / 1e6;
+            if from >= end { break; }
+            let next = short.frames.get(i + 1).map_or(time + duration.unwrap_or(0), |f| f.0);
+            let to = (next as f32 / 1e6).min(end);
+            if to <= start { continue; }
+            let at = time + ((p.at - p.from) * 1e6).round() as i64;
+            let nearby = long.frames.partition_point(|f| f.0 < at - 100_000);
+            fn image(o: &Overview, n: usize) -> &[u8] { &o.pixels[n * FRAME_BYTES..(n + 1) * FRAME_BYTES] }
+            let same = long.frames.iter().enumerate().skip(nearby).take_while(|(_, f)| f.0 <= at + 100_000)
+                .any(|(j, _)| image(short, i).iter().zip(image(long, j)).map(|(x, y)| x.abs_diff(*y) as usize).sum::<usize>() <= FRAME_BYTES * 25);
+            if !same {
+                if from > start { matched.push(section(start, from)); }
+                start = to;
+            }
+        }
+        if end > start { matched.push(section(start, end)); }
+    }
+    matched
 }
 
 /// 与八个初筛采样点共用同一时间区间位图。除了均差也关注局部明显变化。
@@ -599,6 +662,22 @@ pub fn preview(path: &str, media: &Media, at: f64, edge: u32, ctl: &Control) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_stereo_layout_eye_order_and_recording_notes() {
+        let info = |lang: &str, details: &str| parse(&format!("Duration: 00:00:02.00,\nStream #0:0({lang}): Video: ffv1, 640x480, 5 fps\n{details}"), 1).unwrap();
+        let note = |s: &str| info("eng", s).annotation;
+        assert_ne!(note(""), info("fra", "").annotation);
+        for key in ["comment", "ARTIST", "author", "copyright", "creation_time", "title"] {
+            assert_ne!(note(&format!("{key} : A")), note(&format!("{key} : B")));
+        }
+        assert_ne!(note("comment: a\n: b"), note("comment: a\n: c"));
+        assert_ne!(note("title: A"), note("comment: A"));
+        assert_eq!(note("encoder: FFmpeg"), note(""));
+        let layout = |s| info("und", s).playback;
+        assert_ne!(layout("stereo_mode: left_right"), layout("stereo_mode: top_bottom"));
+        assert_ne!(layout("Stereo 3D: side by side"), layout("Stereo 3D: side by side (inverted)"));
+    }
 
     #[test]
     fn song_info_is_understood() {

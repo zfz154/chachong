@@ -98,6 +98,11 @@ fn row_end(t: &Token) -> bool {
     t.line_end || t.ends
 }
 
+// 编号可以是序号或含数字的型号。仅用它找可能对应的同长行，不能把整行直接计作相同。
+fn numbered_row(row: &[Token]) -> Option<u64> {
+    (row.len() >= 3 && row[0].numeric).then(|| mix(row[0].hash ^ mix(row.len() as u64) ^ 0x524F57))
+}
+
 /// 每次遮住一个词。若序号、单价、总价同时存在，再用各数值分别充当行标识。
 /// 用可抵消的逐项散列，避免每换一列就重读整行。
 fn row_keys(row: &[Token]) -> Vec<u64> {
@@ -123,6 +128,8 @@ fn row_keys(row: &[Token]) -> Vec<u64> {
             keys.push(mix(template ^ part(i, t) ^ !(i as u64)));
         }
     }
+    // 材料和价格也可能同时改变，遮掉数字后没有共同模板。优先使用上面更具体的记号。
+    keys.extend(numbered_row(row));
     keys
 }
 
@@ -138,6 +145,11 @@ fn candidate_marks(tokens: &[Token]) -> (u32, Vec<u64>) {
     let mut rows = Vec::new();
     for row in tokens.split_inclusive(row_end) {
         if row.len() < 3 || !has_rows(row) { continue; }
+        if let Some(id) = numbered_row(row) {
+            // 相别、材料列与金额一起变化时，仍可按编号和两端定位。
+            rows.push(id);
+            rows.push(mix(id.rotate_left(7) ^ row.last().unwrap().hash));
+        }
         // 句号、分号也能分隔付款条款。短行分三段留记号，改了材料或状态仍有两段可定位。
         if row.len() <= SPAN {
             for i in 0..3 {
@@ -639,6 +651,13 @@ mod tests {
             assert_eq!(gone(b, a), (expected.1, expected.0));
         };
         for count in [30, 100, 300] {
+            let row = |material, base: u32| (1..=count).map(|n| format!("K{n}\t{material}\t电缆\t{}\t元\n", base+n)).collect::<String>();
+            compare(&row("铝", 1000), &row("铜", 4000), (2*count, 2*count));
+            let phase = |value, base: u32| (1..=count).map(|n| format!("YJV{n}\t{value}\t相\t{}\t元\n", base+n)).collect::<String>();
+            compare(&phase("B", 1000), &phase("A", 4000), (2*count, 2*count));
+            let bill = |material, base: u32| (1..=count).map(|n| format!("{n}\t电缆\t{material}\t米\t2\t{}\t{}\t元\n", base+n, (base+n)*2)).collect::<String>();
+            let inserted = bill("铜", 4000).replace("\n11\t电缆", "\nX1\t铜排\t铜\t米\t3\t5000\t15000\t元\n11\t电缆");
+            compare(&bill("铝", 1000), &inserted, (3*count, 3*count+9));
             for suffix in ["元整。", "元整，须按施工进度节点足额支付给甲方，未经签字不得变更。"] {
                 let text = |base: u32| (1..=count).map(|n| format!("本期应付工程合同含税金额人民币{}{suffix}\n", base+n)).collect::<String>();
                 compare(&text(1000), &text(4000), (count, count));

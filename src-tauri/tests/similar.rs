@@ -77,6 +77,44 @@ fn local_changes_to_same_size_images_are_not_preselected() {
 }
 
 #[test]
+fn floating_tiff_and_appended_motion_video_require_review() {
+    let lab = Lab::new("float-range");
+    // 32 位灰度浮点 TIFF，两处超白数值在无符号图中都变成纯白。
+    let values = scene(2, 320, 240, 0.0);
+    for (name, bright) in [("a.tif", 2.0f32), ("b.tif", 18.0f32)] {
+        let mut data = b"II*\0\x08\0\0\0\x0a\0".to_vec();
+        for (tag,kind,value) in [(256u16,4u16,320u32),(257,4,240),(258,3,32),(259,3,1),(262,3,1),
+            (273,4,134),(277,3,1),(278,4,240),(279,4,320*240*4),(339,3,3)] {
+            data.extend(tag.to_le_bytes());
+            data.extend(kind.to_le_bytes());
+            data.extend(1u32.to_le_bytes());
+            data.extend(value.to_le_bytes());
+        }
+        data.extend(0u32.to_le_bytes());
+        for (i, pixel) in values.chunks_exact(3).enumerate() {
+            let val = if i < 320 { bright } else { pixel[1] as f32 / 255.0 };
+            data.extend(val.to_le_bytes());
+        }
+        lab.write(name, &data);
+    }
+    let snap = lab.scan(&["."]);
+    assert!(snap.pixel_groups.is_empty());
+    let v = view(&snap);
+    assert_eq!(v.images.len(), 1);
+    assert!(ticked(&v.images).is_empty());
+    assert!(v.images[0].items[1].media_warning.as_deref().unwrap().contains("浮点"));
+
+    let lab = Lab::new("jpeg-tail");
+    let original = jpg(3, 320, 240);
+    lab.write("plain.jpg", &original);
+    lab.write("motion.jpg", &[&original[..], b"MotionPhoto_Data\0\0\0\x10ftypisom\0\0\0\0"].concat());
+    let v = view(&lab.scan(&["."]));
+    assert_eq!(v.images.len(), 1);
+    assert!(ticked(&v.images).is_empty());
+    assert!(v.images[0].items[1].media_warning.as_deref().unwrap().contains("动态照片"));
+}
+
+#[test]
 fn resized_local_marks_and_nonvisual_jpeg_data_are_not_preselected() {
     // 纯渐变可能没有足够的纹理进入候选。另用有纹理的底图，确保真正走到局部核对。
     for textured in [false, true] {
@@ -240,12 +278,16 @@ fn resized_and_converted_pictures_are_found_and_the_best_is_kept() {
     assert!(v.videos.is_empty());
     assert_eq!((snap.stats.skipped, snap.skips[0].path.ends_with("坏的.jpg")), (1, true));
 
-    // 优先文件夹比画质要紧
+    // 优先文件夹决定推荐保留件，但不能据此自动舍弃更高分辨率的原图。
     let prefs = Prefs { priority: vec![lab.path("微信")], ..Default::default() };
     let v = build(&snap, &prefs);
     assert_eq!(v.images[0].why, Why::Priority);
-    let kept: Vec<_> = v.images[0].items.iter().filter(|i| !i.tick).map(|i| i.name.as_str()).collect();
-    assert_eq!(kept, ["小.jpg"]);
+    let items = &v.images[0].items;
+    assert_eq!(items.iter().filter(|i| i.keep).map(|i| i.name.as_str()).collect::<Vec<_>>(), ["小.jpg"]);
+    assert_eq!(items.iter().filter(|i| i.tick).map(|i| i.name.as_str()).collect::<Vec<_>>(), ["小 (1).jpg"]);
+    for item in items.iter().filter(|i| i.media.as_ref().unwrap().width > 640) {
+        assert!(!item.tick && item.media_warning.as_deref().unwrap().contains("分辨率较低"));
+    }
 
     // 导出时三张表都在
     let keys = Ticks { finished: snap.finished, images: Some(ticked(&v.images)), ..Default::default() };

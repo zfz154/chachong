@@ -83,7 +83,7 @@ export function ClipCompare({ result, groups, start, ticks, readOnly = false, on
     >
       <p className="muted">
         右边这段在左边的 {placeOf(parts)}。
-        {missing > 0 && <b className="some">其中约 {duration(missing)}左边没有。</b>}
+        {missing > 0 && <b className="some">其中约 {missing < 1 ? `${missing.toFixed(3)} 秒` : duration(missing)}未匹配。</b>}
         {sharper && <b className="some">右边的画面更清楚。</b>}
         位置可能差一两秒。{readOnly && "这是额外的直接匹配，仅供对照，不参与本组删除。"}
       </p>

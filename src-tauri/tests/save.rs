@@ -11,6 +11,25 @@ use chachong_lib::store::{Settings, Store, Ticks};
 use common::*;
 
 #[test]
+fn repeated_corrupt_snapshots_never_replace_an_earlier_backup() {
+    let lab = Lab::new("snapshot-history");
+    let store = Store::new(PathBuf::from(lab.path("data"))).unwrap();
+    for (mode, name) in [(Mode::Find, "result-find.json"), (Mode::Compare, "result-compare.json")] {
+        let path = store.dir.join(name);
+        let old = store.dir.join(format!("{name}.bad"));
+        fs::write(&old, b"earlier").unwrap();
+        for data in [b"{", b"["] {
+            fs::write(&path, data).unwrap();
+            assert!(store.snapshot(mode).is_none());
+            assert!(!path.exists());
+        }
+        assert_eq!(fs::read(old).unwrap(), b"earlier");
+        assert_eq!(fs::read(store.dir.join(format!("{name}.0.bad"))).unwrap(), b"{");
+        assert_eq!(fs::read(store.dir.join(format!("{name}.1.bad"))).unwrap(), b"[");
+    }
+}
+
+#[test]
 fn results_survive_closing_the_program() {
     let lab = Lab::new("store");
     for side in ["甲", "乙"] {

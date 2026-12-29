@@ -118,6 +118,8 @@ pub enum Age {
 /// 一个安装包的版本，和要留的那份比是新是旧
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SetupFacts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_warning: Option<String>,
     pub name: String,
     pub version: String,
     pub age: Age,
@@ -547,7 +549,11 @@ pub(crate) fn media_warning(current: &Media, kept: &Media, different: u8, same_p
         if current.motion || kept.motion { notes.push("动态照片内嵌视频未核实".into()); }
         if current.unverified_frames || kept.unverified_frames { notes.push("多视图或动画未完整解码，其他画面和停留时间未核实".into()); }
         if current.annotation != kept.annotation { notes.push("拍摄信息、图片说明、作者或其他元数据不同".into()); }
-        if current.resolution != kept.resolution { notes.push("打印分辨率（DPI）或单位不同，原始打印尺寸可能不同".into()); }
+        if current.resolution != kept.resolution { notes.push("打印分辨率（DPI）、单位、像素比例或画布位置不同".into()); }
+        if current.float_pixels != kept.float_pixels { notes.push("浮点图像原始数值不同，请核对亮度和细节".into()); }
+        if u64::from(current.width) * u64::from(current.height) > u64::from(kept.width) * u64::from(kept.height) {
+            notes.push(format!("保留图分辨率较低（{}×{} → {}×{}），可能丢失细节", current.width, current.height, kept.width, kept.height));
+        }
         if current.frame_ms != kept.frame_ms { notes.push("各帧停留时间不同".into()); }
         if current.loops != kept.loops { notes.push("动画循环次数不同".into()); }
         if current.frames > 1 || kept.frames > 1 {
@@ -563,8 +569,8 @@ pub(crate) fn media_warning(current: &Media, kept: &Media, different: u8, same_p
     }
     let mut warnings = Vec::new();
     if current.color_profile != kept.color_profile { warnings.push("视频色彩范围、原色或传递曲线不同，显示效果可能不同"); }
-    if current.playback != kept.playback { warnings.push("默认播放、强制字幕或评论轨等播放属性不同"); }
-    if current.annotation != kept.annotation { warnings.push("视频标题或轨道标题不同"); }
+    if current.playback != kept.playback { warnings.push("立体布局、左右眼顺序、默认播放、强制字幕或评论轨等播放属性不同"); }
+    if current.annotation != kept.annotation { warnings.push("视频标题、轨道标题、语言、批注、作者、版权或创建时间等信息不同"); }
     if current.chapters || kept.chapters { warnings.push("包含章节，标题和时间未核实"); }
     if current.attachments || kept.attachments { warnings.push("含附件、封面或数据轨，未核实内容"); }
     if current.video_alpha || kept.video_alpha { warnings.push("视频含透明通道，透明度未逐帧核实"); }
@@ -811,7 +817,7 @@ fn similar_groups(b: &mut Builder, by_content: &[Vec<u32>], kind: Kind, ai: bool
 
 /// 截取片段时整轨摘要不能证明所选时间段内的轨道一致。
 pub(crate) fn clip_warning(current: &Media, kept: &Media) -> Option<String> {
-    let mut notes = Vec::new();
+    let mut notes = vec!["片段按声音定位和画面抽样判断，可能漏掉短暂变化，请核对原片".to_string()];
     for (label, m) in [("本段", current), ("保留件", kept)] {
         if let Some(end) = m.audio_seconds.filter(|s| s - m.seconds > 0.001) {
             let sound = match m.tail_signal {
@@ -824,10 +830,10 @@ pub(crate) fn clip_warning(current: &Media, kept: &Media) -> Option<String> {
         }
     }
     if current.color_profile != kept.color_profile { notes.push("视频色彩范围、原色或传递曲线不同".into()); }
-    if current.playback != kept.playback { notes.push("默认播放、强制字幕或评论轨等播放属性不同".into()); }
-    if current.annotation != kept.annotation { notes.push("视频标题或轨道标题不同".into()); }
+    if current.playback != kept.playback { notes.push("立体布局、眼序、默认播放、强制字幕或评论轨等播放属性不同".into()); }
+    if current.annotation != kept.annotation { notes.push("视频标题、轨道语言、批注、作者、版权或拍摄时间等信息不同".into()); }
     if current.audio.len().max(kept.audio.len()) > 1 || current.audio != kept.audio {
-        notes.push(format!("音轨分别为 {} 和 {} 条，仅用第一条定位，其他音轨及语言未核实",
+        notes.push(format!("音轨分别为 {} 和 {} 条，使用首轨和可读取的默认轨定位，未逐轨核实内容和语言",
             current.audio.len(), kept.audio.len()));
     }
     if !current.subtitles.is_empty() || !kept.subtitles.is_empty() {
@@ -1043,7 +1049,7 @@ fn sound_quality(song: &Song) -> (bool, i64) {
     (false, (song.kbps * worth / 16.0).round() as i64)
 }
 
-pub(crate) fn song_facts(s: &Song, kept: &Song, only: f32, lacks: f32, other: bool) -> SongFacts {
+pub(crate) fn song_facts(s: &Song, kept: &Song, only: f32, lacks: f32, other: bool, speed_adjusted: bool) -> SongFacts {
     let mut warnings = Vec::new();
     if s.tracks.max(kept.tracks) > 1 {
         let track = |song: &Song| {
@@ -1058,6 +1064,16 @@ pub(crate) fn song_facts(s: &Song, kept: &Song, only: f32, lacks: f32, other: bo
     }
     if s.side_signal != kept.side_signal {
         warnings.push("左右声道差分不同，请核对立体声内容".into());
+    }
+    if s.multichannel || kept.multichannel {
+        if s.multichannel && s.channel_hash.is_none() || kept.multichannel && kept.channel_hash.is_none() {
+            warnings.push("未能完整核对多声道录音，请逐声道检查".into());
+        } else if s.channel_hash != kept.channel_hash {
+            warnings.push("多声道原始录音或声道布局不同，请核对低频等各声道".into());
+        }
+    }
+    if speed_adjusted {
+        warnings.push("经小幅变速校正后匹配，请核对播放速度和录音内容".into());
     }
     SongFacts {
         tracks: s.tracks,
@@ -1103,8 +1119,12 @@ fn song_groups(b: &mut Builder, by_content: &[Vec<u32>]) -> Vec<Group> {
         item.score = item.score.map(|s| twin.map_or(s, |t| t.0.score));
         let (only, lacks) = twin.map_or((0.0, 0.0), |t| t.1);
         let kept = song(keep).unwrap();
-        if s.side_signal != kept.side_signal { item.score = None; }
-        item.song = Some(song_facts(s, kept, only, lacks, twin.is_some_and(|t| t.0.score < crate::songs::SAME)));
+        if s.side_signal != kept.side_signal || s.channel_hash != kept.channel_hash
+            || s.multichannel && s.channel_hash.is_none() || kept.multichannel && kept.channel_hash.is_none() {
+            item.score = None;
+        }
+        item.song = Some(song_facts(s, kept, only, lacks, twin.is_some_and(|t| t.0.score < crate::songs::SAME),
+            twin.is_some_and(|t| t.0.speed_adjusted)));
     };
     star_groups(b, by_content, &near, order, facts, Why::BestSound)
 }
@@ -1117,7 +1137,8 @@ pub(crate) fn setup_facts(s: &Setup, k: &Setup, same: bool) -> SetupFacts {
         Some(Ordering::Greater) => Age::Newer,
         None => Age::Unknown,
     };
-    SetupFacts { name: s.name.clone(), version: s.version.clone(), age, major: setups::other_major(s, k), renamed: s.stem != k.stem }
+    SetupFacts { name: s.name.clone(), version: s.version.clone(), age, major: setups::other_major(s, k),
+        renamed: s.stem != k.stem, machine_warning: setups::machine_warning(s, k) }
 }
 
 fn setup_groups(b: &mut Builder, by_content: &[Vec<u32>]) -> Vec<Group> {
@@ -1144,10 +1165,10 @@ fn setup_groups(b: &mut Builder, by_content: &[Vec<u32>]) -> Vec<Group> {
     star_groups(b, by_content, &near, order, facts, Why::NewestVersion)
 }
 
-/// 短的里大约有几秒在长的里找不到。位置只能算到一两秒，差这么点当作没有
+/// 保留短于一秒的缺口，只消除浮点计算产生的微小误差。
 fn missing(clip: &Clip, seconds: f32) -> f32 {
     let left = seconds - crate::clips::covered(&clip.parts);
-    if left < 2.5 {
+    if left < 0.001 {
         0.0
     } else {
         left
@@ -1239,6 +1260,10 @@ pub fn build(snap: &Snapshot, prefs: &Prefs) -> View {
         group.items.sort_by_cached_key(|i| (!i.keep, i.side, join(&b.paths[i.dir as usize], &i.name).to_lowercase()));
     }
     groups.sort_by(|a, b| b.saving.cmp(&a.saving));
+    // 删除后重建视图也只使用本次实际参与相似检查的路径，不能借普通件带入保护区副本。
+    for files in &mut by_content {
+        files.retain(|&id| snap.files[id as usize].compared);
+    }
     // 每一类各用自己的副本名，防止视频筛选把同字节的音乐别名替换掉。
     let mut song_files = vec![Vec::new(); by_content.len()];
     for (id, c) in snap.contents.iter().enumerate() {

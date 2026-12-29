@@ -300,7 +300,7 @@ const ItemRow = memo(function ItemRow({
   if (reference) {
     badges.push(<span className="badge plain" key="reference">仅供对照</span>);
   } else if (item.keep && !ticked && !compare) {
-    const reason = group.why === "best_sound" && item.song?.track_warning ? "多音轨，需核对" : REASONS[group.why];
+    const reason = group.why === "best_sound" && item.song?.track_warning ? "录音需核对" : REASONS[group.why];
     badges.push(
       <span className="badge keep" key="keep">
         保留{reason && ` · ${reason}`}
@@ -426,7 +426,7 @@ function ClipFacts({ clip }: { clip: NonNullable<Item["clip"]> }) {
   return (
     <>
       <b className={missing > 0 ? "some" : "none"} title={placeOf(parts)}>
-        {missing > 0 ? `约 ${duration(missing)}保留的那份没有` : "抽样画面覆盖整段"}
+        {missing > 0 ? `约 ${missing < 1 ? `${missing.toFixed(3)} 秒` : duration(missing)}未匹配` : "抽样画面覆盖整段"}
       </b>
       {sharper && <b className="some">比保留的更清楚</b>}
       <span title={placeOf(parts)}>{parts.length === 1 ? `在 ${placeOf(parts)} · ` : `分成 ${parts.length} 截 · `}</span>

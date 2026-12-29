@@ -149,6 +149,9 @@ fn setup_notes(s: &SetupFacts) -> String {
     if s.major {
         out.push("主版本不同，可能要一起留着");
     }
+    if let Some(warning) = &s.machine_warning {
+        out.push(warning.as_str());
+    }
     if s.renamed {
         out.push("文件名不一样");
     }
@@ -213,7 +216,8 @@ impl<'a> MediaPairs<'a> {
                 check.score = t.score;
                 if a == t.a { t.gone } else { (t.gone.1, t.gone.0) }
             };
-            check.song = Some(song_facts(current.song.as_ref()?, kept.song.as_ref()?, only, lacks, check.score < crate::songs::SAME));
+            check.song = Some(song_facts(current.song.as_ref()?, kept.song.as_ref()?, only, lacks, check.score < crate::songs::SAME,
+                a != b && self.songs.get(&ids).is_some_and(|t| t.speed_adjusted)));
             return Some(check);
         }
         let mut mask = 0;
@@ -234,6 +238,11 @@ impl<'a> MediaPairs<'a> {
             }
         }
         check.media_warning = media_warning(current.media.as_ref()?, kept.media.as_ref()?, mask, a == b);
+        if victim != keeper && crate::remove::guarded(self.snap, keeper) {
+            let notes = check.media_warning.get_or_insert_with(String::new);
+            if !notes.is_empty() { notes.push('，'); }
+            notes.push_str("实际保留文件受保护，请另行核实备份");
+        }
         Some(check)
     }
 }
@@ -555,7 +564,7 @@ pub fn write(path: &Path, snap: &Snapshot, view: &View, ticks: &Ticks) -> Result
                 .filter(|item| item.side == 1 && item.flags & FLAG_HARD_LINK == 0)
                 .map(|item| item.key).collect();
             crate::remove::plan(snap, &candidates, Action::Delete).summary.bytes
-        } else { theoretical };
+        } else { crate::remove::find_saving(snap, &view.groups) };
         let mut lines = vec![
             ("扫描完成时间", time.map_or(String::new(), |t| t.format("%Y-%m-%d %H:%M").to_string())),
             ("扫描的文件夹", snap.roots.join("\n")),
@@ -572,10 +581,8 @@ pub fn write(path: &Path, snap: &Snapshot, view: &View, ticks: &Ticks) -> Result
             ("新旧安装包的组数", view.setups.len().to_string()),
             ("没能检查的", snap.stats.skipped.to_string()),
         ];
-        if compare {
-            lines.push(("B 侧理论重复量", size_text(theoretical)));
-            lines.push(("可省空间口径", "按导出时可制定的删除方案统计，实际处理前仍须核对文件内容和位置。".into()));
-        }
+        lines.push((if compare { "B 侧理论重复量" } else { "理论重复量" }, size_text(theoretical)));
+        lines.push(("可省空间口径", "按导出时可制定的删除方案统计，实际处理前仍须核对文件内容和位置。".into()));
         if snap.stats.excluded_docs > 0 {
             lines.push(("受保护目录中未比较正文的文档", snap.stats.excluded_docs.to_string()));
         }

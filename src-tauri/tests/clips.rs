@@ -128,6 +128,25 @@ fn an_only_audio_track_can_have_a_silent_or_audible_tail() {
 }
 
 #[test]
+fn silent_first_track_and_a_brief_visual_change() {
+    let lab = Lab::new("default-audio-and-gap");
+    film(&lab, "original.mp4", 73, 36, Some(141));
+    ffmpeg(&["-ss", "5", "-t", "16", "-i", &lab.path("original.mp4"), "-f", "lavfi",
+        "-i", "anullsrc=r=8000:cl=mono:d=16", "-map", "0:v", "-map", "1:a", "-map", "0:a",
+        "-disposition:a:0", "0", "-disposition:a:1", "default",
+        "-vf", "negate=enable='between(n,38,42)'", "-c:v", "ffv1", "-c:a", "pcm_s16le", "-threads", "1", &lab.path("part.mkv")]);
+    let cache = memory();
+    for _ in 0..2 {
+        let snap = lab.try_scan(Mode::Find, &["."], &cache).unwrap();
+        let v = view(&snap);
+        let part = item(&v, "part.mkv");
+        let facts = part.clip.as_ref().unwrap();
+        assert!(!part.tick && part.media_warning.as_ref().unwrap().contains("默认轨"));
+        assert!((facts.missing - 1.0).abs() < 0.3, "{facts:?}");
+    }
+}
+
+#[test]
 fn extra_audio_and_subtitle_tails_do_not_extend_the_picture() {
     let lab = Lab::new("extra-tracks");
     film(&lab, "original.mp4", 120, 23, Some(121));

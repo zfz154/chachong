@@ -29,6 +29,7 @@ function PlannedPath({ path, keep = false, cancelled = false }: { path: string; 
   return (
     <>
       <span className="where"><b className={keep ? "own" : undefined}>{keep ? "保留 " : cancelled ? "已取消勾选 " : "处理 "}</b>{path}</span>
+      {/(?:^|[^ ]) (?=\\|$)/.test(path) && <span className="own some">文件名或目录名末尾有 1 个空格</span>}
       {spaces && <span className="own some">路径中有连续空格（{spaces.map((s) => s.length + " 个").join("、")}）</span>}
     </>
   );
@@ -54,6 +55,8 @@ function PlannedFiles({ items, dirs, lastCopies, cancelled = false }: { items: P
             {(item.flags & FLAG.dirAttributes) !== 0 && <span className="own some">所在目录或上级目录有隐藏或系统属性</span>}
             {last.has(item.key) && <span className="own some">未核实到主内容和附加数据均一致的备份</span>}
             {item.keeper && <PlannedPath path={fullPath(dirs[item.keeper.dir], item.keeper.name)} keep />}
+            {item.keeper && (item.keeper.flags & FLAG.attributes) !== 0 && <span className="own some">保留文件为只读、隐藏或系统文件</span>}
+            {item.keeper && (item.keeper.flags & (FLAG.project | FLAG.program | FLAG.appData)) !== 0 && <span className="own some">保留文件在项目、程序或软件数据目录中</span>}
             {item.keeper && (item.keeper.flags & FLAG.dirAttributes) !== 0 && <span className="own some">保留文件位于隐藏或系统目录中</span>}
             {item.setup && setupNotes(item.setup).map((n) => <span key={n.text} className={n.lost ? "own some" : "muted"}>{n.text}</span>)}
             {item.ai && aiNotes(item.ai).map((n) => <span key={n.text} className={n.lost ? "own some" : "muted"}>{n.text}</span>)}
@@ -166,7 +169,7 @@ export function Confirm({ plan, action, tab, losing, hidden, result, items, onCa
                 <p className="callout bad">其中 {count(losing)} 个可能有未保留的音轨或片段、音质更好或录音不同，删了可能就没了。</p>
               )}
               {tab === "setups" && losing > 0 && (
-                <p className="callout bad">其中 {count(losing)} 个比留下的新、看不出新旧，或者主版本不同，不一定能互相替代。</p>
+                <p className="callout bad">其中 {count(losing)} 个比留下的新、看不出新旧，或者主版本、启动程序架构不同，不一定能互相替代。</p>
               )}
               {(tab === "songs" || tab === "setups") && losing === 0 && (
                 <p className="callout">

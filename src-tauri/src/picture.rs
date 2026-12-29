@@ -96,6 +96,7 @@ struct ContainerInfo {
     annotation: Option<crate::model::Hash>,
     resolution: Option<crate::model::Hash>,
     unverified_frames: bool,
+    floating: bool,
     // 只用于 WIC 不摆正的 PNG 和 WebP。
     turn: u16,
 }
@@ -217,6 +218,7 @@ fn item_annotations(bytes: &[u8], meta: &[u8]) -> Option<crate::model::Hash> {
 fn png_info(mut rest: &[u8], info: &mut ContainerInfo) {
     let mut profile = blake3::Hasher::new();
     let mut annotation = blake3::Hasher::new();
+    let mut placement = blake3::Hasher::new();
     let mut managed = false;
     let mut standard_srgb = false;
     let mut custom = false;
@@ -239,17 +241,17 @@ fn png_info(mut rest: &[u8], info: &mut ContainerInfo) {
                 info.cover = true;
                 info.frame_ms.push(0);
             }
-            b"gAMA" | b"iCCP" | b"sRGB" | b"cHRM" | b"cICP" => {
+            b"gAMA" | b"iCCP" | b"sRGB" | b"cHRM" | b"cICP" | b"cLLi" | b"mDCv" => {
                 profile.update(&rest[..len + 8]);
                 standard_srgb |= &rest[4..8] == b"sRGB" && data == [0];
-                custom |= matches!(&rest[4..8], b"iCCP" | b"cHRM" | b"cICP");
+                custom |= matches!(&rest[4..8], b"iCCP" | b"cHRM" | b"cICP" | b"cLLi" | b"mDCv");
                 if &rest[4..8] == b"gAMA" && len == 4 {
                     info.gamma = Some(u32::from_be_bytes(data.try_into().unwrap())).filter(|v| *v != 0);
                 }
                 managed |= matches!(&rest[4..8], b"iCCP" | b"sRGB");
             }
-            b"pHYs" if len == 9 => info.resolution = Some(*blake3::hash(data).as_bytes()),
-            b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" => {
+            b"pHYs" | b"oFFs" if len == 9 => { placement.update(&rest[4..len + 8]); }
+            b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" | b"tIME" => {
                 annotation.update(&rest[..len + 8]);
                 if &rest[4..8] == b"eXIf" { info.turn = exif_turn(data); }
             }
@@ -261,11 +263,12 @@ fn png_info(mut rest: &[u8], info: &mut ContainerInfo) {
     // WIC 转出的普通 sRGB 图常同时标有标准 gamma，与默认 sRGB 显示一致。
     let default_profile = standard_srgb && !custom && matches!(info.gamma, None | Some(45455));
     if profile.count() > 0 && !default_profile { info.profile = Some(*profile.finalize().as_bytes()); }
+    if placement.count() > 0 { info.resolution = Some(*placement.finalize().as_bytes()); }
     if annotation.count() > 0 { info.annotation = Some(*annotation.finalize().as_bytes()); }
     if managed { info.gamma = None; }
 }
 
-/// 只解析 JPEG 第一个扫描段之前的标记，避免把压缩像素当元数据。
+/// 首个扫描段前查标记，结束标记之后再查独立附带的视频。
 fn jpeg_info(bytes: &[u8], result: &mut ScanImage) {
     let Some(mut rest) = bytes.strip_prefix(b"\xff\xd8") else { return };
     let mut profile = blake3::Hasher::new();
@@ -273,14 +276,26 @@ fn jpeg_info(bytes: &[u8], result: &mut ScanImage) {
     while rest.first() == Some(&0xff) {
         rest = &rest[1..];
         if rest.first() == Some(&0xff) { continue; }
-        if rest.len() < 3 || matches!(rest[0], 0xda | 0xd9) { break; }
+        if rest.len() < 3 || rest[0] == 0xd9 { break; }
         let len = u16::from_be_bytes([rest[1], rest[2]]) as usize;
         if len < 2 || len >= rest.len() { break; }
         let data = &rest[3..len+1];
         match rest[0] {
-            // WIC 未指定分辨率时也写英寸，两个密度都是 0，此时没有可用的打印尺寸。
-            0xe0 if data.starts_with(b"JFIF\0") && data.len() >= 12 && data[7] != 0 && data[8..12] != [0; 4] => {
-                result.resolution = Some(*blake3::hash(&data[7..12]).as_bytes());
+            0xda => {
+                // 跳过 SOS 头。熵编码中的 FF 要转义，不能用文件最后一个 FF D9 定位附带视频。
+                let scan = &rest[len+1..];
+                if let Some(end) = scan.windows(2).position(|w| w == b"\xff\xd9") {
+                    let tail = &scan[end+2..];
+                    result.motion |= tail.windows(16).any(|w| w == b"MotionPhoto_Data")
+                        || tail.windows(12).any(|w| &w[4..8] == b"ftyp" && u32::from_be_bytes(w[..4].try_into().unwrap()) >= 12);
+                }
+                break;
+            }
+            0xe0 if data.starts_with(b"JFIF\0") && data.len() >= 12 && data[8..12] != [0; 4] => {
+                // 单位为 0 时两数表示像素比例。正方形是默认值。
+                if data[7] != 0 || data[8..10] != data[10..12] {
+                    result.resolution = Some(*blake3::hash(&data[7..12]).as_bytes());
+                }
             }
             0xe2 if data.starts_with(b"MPF\0") => result.unverified_frames = true,
             0xe2 if data.starts_with(b"ICC_PROFILE\0") => { profile.update(data); }
@@ -301,8 +316,8 @@ fn exif_turn(data: &[u8]) -> u16 {
     tiff_info(data.strip_prefix(b"Exif\0\0").unwrap_or(data), &mut ContainerInfo::default()).unwrap_or(1)
 }
 
-/// TIFF 首个 IFD。短值就在表项里，长值按相对 TIFF 头的偏移取，不能比较偏移本身。
-fn tiff_info(bytes: &[u8], info: &mut ContainerInfo) -> Option<u16> {
+/// TIFF 首个 IFD 及其 EXIF、GPS 子表。短值就在表项里，长值按相对 TIFF 头的偏移取。
+fn tiff_info<'a>(bytes: &'a [u8], info: &mut ContainerInfo) -> Option<u16> {
     let little = match bytes.get(..4)? { b"II*\0" => true, b"MM\0*" => false, _ => return None };
     let word = |p: &[u8]| if little { u16::from_le_bytes([p[0],p[1]]) } else { u16::from_be_bytes([p[0],p[1]]) };
     let size = |p: &[u8]| if little { u32::from_le_bytes([p[0],p[1],p[2],p[3]]) } else { u32::from_be_bytes([p[0],p[1],p[2],p[3]]) };
@@ -311,6 +326,17 @@ fn tiff_info(bytes: &[u8], info: &mut ContainerInfo) -> Option<u16> {
     let mut turn = None;
     let mut notes = blake3::Hasher::new();
     let mut density = blake3::Hasher::new();
+    let mut budget = bytes.len();
+    let mut value = |entry: &'a [u8]| -> Option<&'a [u8]> {
+        let width = match word(&entry[2..]) {
+            1 | 2 | 6 | 7 => 1, 3 | 8 => 2, 4 | 9 | 11 | 13 => 4, 5 | 10 | 12 => 8, _ => return None,
+        };
+        let len = (size(&entry[4..]) as usize).checked_mul(width)?;
+        budget = budget.checked_sub(len)?;
+        if len <= 4 { Some(&entry[8..8+len]) }
+        else { bytes.get(size(&entry[8..]) as usize..)?.get(..len) }
+    };
+    let mut incomplete = false;
     for entry in ifd[2..].chunks_exact(12).take(count) {
         let tag = word(entry);
         let kind = word(&entry[2..]);
@@ -320,22 +346,40 @@ fn tiff_info(bytes: &[u8], info: &mut ContainerInfo) -> Option<u16> {
             continue;
         }
         let target = match tag {
-            // 标题、说明、作者、XMP、版权、IPTC、Photoshop、Windows 的标题和批注。
-            269 | 270 | 285 | 306 | 315 | 700 | 33432 | 33723 | 34377 | 40091..=40095 => &mut notes,
+            // 标题、说明、设备、软件、作者、XMP、版权、IPTC、Photoshop、Windows 的标题和批注。
+            269..=272 | 285 | 305 | 306 | 315 | 700 | 33432 | 33723 | 34377 | 40091..=40095 => &mut notes,
             282 | 283 | 296 => &mut density,
+            339 if kind == 3 => {
+                info.floating |= value(entry).is_none_or(|v| v.chunks_exact(2).any(|s| word(s) == 3));
+                continue;
+            }
+            34665 | 34853 => {
+                // 子表保留实际的标签类型和取值，避免将偏移变化当作拍摄信息变化。
+                let mut read = || {
+                    if !matches!(kind, 4 | 13) || n != 1 { return None; }
+                    let sub = bytes.get(size(&entry[8..]) as usize..)?;
+                    let len = word(sub.get(..2)?) as usize * 12;
+                    notes.update(&entry[..2]).update(&sub[..2]);
+                    for field in sub.get(2..2+len)?.chunks_exact(12) {
+                        notes.update(&field[..8]).update(value(field)?);
+                    }
+                    Some(())
+                };
+                incomplete |= read().is_none();
+                continue;
+            }
             34675 => {
-                if let Some(profile) = bytes.get(size(&entry[8..]) as usize..).and_then(|p| p.get(..n)) {
+                if let Some(profile) = value(entry) {
                     info.profile = Some(*blake3::hash(profile).as_bytes());
-                }
+                } else { incomplete = true; }
                 continue;
             }
             _ => continue,
         };
-        let len = n * match kind { 3 | 8 => 2, 4 | 9 | 11 => 4, 5 | 10 | 12 => 8, _ => 1 };
-        let data = if len <= 4 { Some(&entry[8..8 + len]) }
-            else { bytes.get(size(&entry[8..]) as usize..).and_then(|p| p.get(..len)) };
-        target.update(&entry[..8]).update(data.unwrap_or(&entry[8..]));
+        if let Some(data) = value(entry) { target.update(&entry[..8]).update(data); }
+        else { incomplete = true; }
     }
+    if incomplete { notes.update(blake3::hash(bytes).as_bytes()); }
     if notes.count() > 0 { info.annotation = Some(*notes.finalize().as_bytes()); }
     if density.count() > 0 { info.resolution = Some(*density.finalize().as_bytes()); }
     turn
@@ -343,6 +387,10 @@ fn tiff_info(bytes: &[u8], info: &mut ContainerInfo) -> Option<u16> {
 
 /// 跳过调色板和图像子块。批注和纯文本扩展可以在循环设置或最后一帧之后。
 fn gif_info(bytes: &[u8], info: &mut ContainerInfo) -> Option<()> {
+    // GIF 像素宽高比为 (n + 15) / 64，0 未指定，49 为正方形。
+    if !matches!(bytes.get(12)?, 0 | 49) {
+        info.resolution = Some(*blake3::hash(&bytes[12..13]).as_bytes());
+    }
     let palette = |flag: u8| if flag & 0x80 == 0 { 0 } else { 6usize << (flag & 7) };
     let mut tail = bytes.get(13 + palette(*bytes.get(10)?)..)?;
     let mut notes = blake3::Hasher::new();
@@ -375,6 +423,42 @@ fn animation(reader: impl std::io::BufRead + std::io::Seek + 'static) -> Option<
     Some(PngDecoder::new(reader).ok()?.apng().ok()?.into_frames())
 }
 
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn subdirectory_values_matter_but_offsets_do_not() {
+        let note = |tag: u16, at: u32, value: &[u8]| {
+            let mut t = b"II*\0\x08\0\0\0\x01\0".to_vec();
+            t.extend(tag.to_le_bytes());
+            t.extend_from_slice(b"\x04\0\x01\0\0\0\x1a\0\0\0\0\0\0\0");
+            t.extend_from_slice(b"\x01\0\x03\x90\x02\0\x05\0\0\0");
+            t.extend(at.to_le_bytes());
+            t.resize(at as usize, 0);
+            t.extend_from_slice(value);
+            container_info(&t).annotation
+        };
+        for tag in [34665, 34853] {
+            assert_ne!(note(tag, 44, b"2001\0"), note(tag, 44, b"2026\0"));
+            assert_eq!(note(tag, 44, b"2001\0"), note(tag, 48, b"2001\0"));
+        }
+    }
+
+    #[test]
+    fn verify_pixel_aspect_hdr_offset_and_time() {
+        let mut gif = *b"GIF89a\x01\0\x01\0\0\0\x31";
+        let square = container_info(&gif).resolution;
+        gif[12] = 113;
+        assert_ne!(square, container_info(&gif).resolution);
+        for tag in [b"cLLi", b"oFFs", b"tIME"] {
+            let png = |n: u8| container_info(&[&b"\x89PNG\r\n\x1a\n\0\0\0\x09"[..], tag, &[n,0,0,0,0,0,0,0,0,0,0,0,0]].concat());
+            let (a,b) = (png(1), png(2));
+            assert_ne!((a.profile, a.annotation, a.resolution), (b.profile, b.annotation, b.resolution));
+        }
+    }
+}
+
 fn animation_picture(frame: image::Frame, size: Size) -> Picture {
     let source = frame.into_buffer();
     let full = source.dimensions();
@@ -392,6 +476,7 @@ pub(crate) struct ScanImage {
     pub full: (u32, u32),
     pub frames: u32,
     pub pixel_hash: Option<crate::model::Hash>,
+    pub float_pixels: Option<crate::model::Hash>,
     pub alpha: Option<crate::model::Hash>,
     pub frame_ms: Vec<u32>,
     pub loops: Option<u32>,
@@ -402,6 +487,39 @@ pub(crate) struct ScanImage {
     pub resolution: Option<crate::model::Hash>,
     pub unverified_frames: bool,
     pub motion: bool,
+}
+
+/// 在 WIC 转成无符号整数前核对原始浮点通道。负值和超过白点的值都可能携带信息。
+#[allow(non_upper_case_globals)] // WIC 的像素格式常量使用 Windows SDK 的原名。
+fn float_hash(frame: &IWICBitmapFrameDecode, w: u32, h: u32, floating: bool, source: &[u8]) -> Option<crate::model::Hash> {
+    let format = unsafe { frame.GetPixelFormat() }.ok();
+    let bytes = match format {
+        Some(GUID_WICPixelFormat16bppGrayHalf) => 2,
+        Some(GUID_WICPixelFormat32bppGrayFloat) => 4,
+        Some(GUID_WICPixelFormat48bppRGBHalf) => 6,
+        Some(GUID_WICPixelFormat64bppRGBHalf | GUID_WICPixelFormat64bppRGBAHalf | GUID_WICPixelFormat64bppPRGBAHalf) => 8,
+        Some(GUID_WICPixelFormat96bppRGBFloat) => 12,
+        Some(GUID_WICPixelFormat128bppRGBFloat | GUID_WICPixelFormat128bppRGBAFloat | GUID_WICPixelFormat128bppPRGBAFloat) => 16,
+        _ if floating => return Some(*blake3::hash(source).as_bytes()),
+        _ => return None,
+    };
+    let read = || {
+        let stride = w.checked_mul(bytes)?;
+        let rows = (1_048_576 / stride).max(1).min(h);
+        let mut buffer = vec![0; stride as usize * rows as usize];
+        let mut hash = blake3::Hasher::new();
+        hash.update(&format?.to_u128().to_le_bytes());
+        for y in (0..h).step_by(rows as usize) {
+            let count = rows.min(h - y);
+            let rect = WICRect { X: 0, Y: y as i32, Width: w as i32, Height: count as i32 };
+            let chunk = &mut buffer[..stride as usize * count as usize];
+            unsafe { frame.CopyPixels(&rect, stride, chunk) }.ok()?;
+            hash.update(chunk);
+        }
+        Some(*hash.finalize().as_bytes())
+    };
+    // 若解码器无法提供原值，不能仅凭裁剪后的画面认定两份相同。
+    Some(read().unwrap_or_else(|| *blake3::hash(source).as_bytes()))
 }
 
 /// 只有完整像素一致才允许共用候选。单独比较透明度，防止白底缩略图掩盖差异。
@@ -432,7 +550,7 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
             }
             animation_picture(first, Size::Square(side))
         }.oriented(png.turn);
-        return Some(ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha,
+        return Some(ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, float_pixels: None, alpha,
             frame_ms: png.frame_ms, loops: png.loops, cover: png.cover, color_profile: png.profile, flat_graphic: false,
             annotation: png.annotation, resolution: png.resolution, unverified_frames: bytes.get(24) == Some(&16), motion: false });
     }
@@ -446,7 +564,7 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
             (0..frames).map(|i| gif_delay(&decoder, i)).collect()
         } else { png.frame_ms };
         let unverified_frames = png.unverified_frames || (!frame_ms.is_empty() && frame_ms.len() != frames as usize);
-        let mut result = ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha: None,
+        let mut result = ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, float_pixels: None, alpha: None,
             frame_ms, loops: png.loops, cover: false, color_profile: png.profile,
             unverified_frames, resolution: png.resolution,
             flat_graphic: false, annotation: png.annotation, motion: false };
@@ -455,6 +573,8 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
             let frame = decoder.GetFrame(0).ok()?;
             let (mut w, mut h) = (0, 0);
             frame.GetSize(&mut w, &mut h).ok()?;
+            if w == 0 || h == 0 { return None; }
+            result.float_pixels = float_hash(&frame, w, h, png.floating, bytes);
             let rgba = factory.CreateFormatConverter().ok()?;
             rgba.Initialize(&frame, &GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
             let mut pixels = blake3::Hasher::new();
@@ -462,6 +582,7 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
             let mut transparent = false;
             let mut tones = [0u32; 256];
             if let Some(profile) = result.color_profile { pixels.update(&profile); }
+            if let Some(raw) = result.float_pixels { pixels.update(b"float").update(&raw); }
             let turn = if png.turn > 1 { png.turn } else { orientation(&frame) };
             pixels.update(&w.to_le_bytes()).update(&h.to_le_bytes()).update(&turn.to_le_bytes());
             // 分条读原尺寸，避免同时展开整张大图。

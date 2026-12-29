@@ -150,7 +150,7 @@ impl Store {
             Err(e) => {
                 // 损坏的旧结果仍可重新扫描。临时读不到时不要移动原件。
                 if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) {
-                    let _ = fs::rename(self.dir.join(&name), self.dir.join(format!("{name}.bad")));
+                    let _ = self.archive_bad(&name);
                 }
                 None
             }
@@ -185,8 +185,26 @@ impl Store {
             Err(e) if e.is_io() => return Err(format!("读取勾选失败（{}）：{e}", path.display())),
             Err(_) => {}
         }
-        let backup = (0..).map(|n| self.dir.join(format!("{name}.{n}.bad"))).find(|p| !p.exists()).unwrap();
-        fs::rename(&path, backup).map_err(|e| format!("无法保留损坏的勾选文件（{}）：{e}", path.display()))
+        self.archive_bad(&name).map_err(|e| format!("无法保留损坏的勾选文件（{}）：{e}", path.display()))
+    }
+
+    // MoveFileW 不覆盖目标。即便另一个窗口刚保存了同名备份，也只能换下一个编号。
+    fn archive_bad(&self, name: &str) -> io::Result<()> {
+        use windows::{core::HSTRING, Win32::Storage::FileSystem::MoveFileW};
+        let path = |name: &str| HSTRING::from(crate::winfs::verbatim(&self.dir.join(name).to_string_lossy()).as_os_str());
+        let source = path(name);
+        let mut n = 0u64;
+        loop {
+            let dest = path(&format!("{name}.{n}.bad"));
+            match unsafe { MoveFileW(&source, &dest) } {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let err = io::Error::from_raw_os_error((e.code().0 & 0xffff) as i32);
+                    if err.kind() != io::ErrorKind::AlreadyExists { return Err(err); }
+                    n += 1;
+                }
+            }
+        }
     }
 
     pub fn cache_path(&self) -> PathBuf {

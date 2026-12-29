@@ -101,6 +101,13 @@ fn listen(c: &Candidate, ctl: &Control) -> Result<(Note, HandleInfo), Fail> {
         let Some(track) = song.default_track.filter(|&n| n != song.track && marks.is_empty()) else { break };
         song = video::probe_song_track(&c.path, c.size, track, ctl)?;
     }
+    if song.multichannel && song.seconds >= SHORTEST {
+        song.channel_hash = match video::channel_hash(&c.path, song.track, ctl) {
+            Ok(hash) => hash,
+            Err(VideoFail::Cancelled) => return Err(Fail::Cancelled),
+            Err(_) => None,
+        };
+    }
     // 歌比视频多得多，记号少留一些也够用
     marks.retain(|m| m.kind.wrapping_mul(0x85EB_CA6B).rotate_left(13) % 3 == 0);
     let after = handle_info(&file)?;
@@ -131,7 +138,7 @@ fn exact_shift(a: &[u32], b: &[u32], p: &Part) -> i32 {
 
 /// 从对上的各截里挑出先后顺序一致、互不重叠、加起来最长的。
 /// 副歌反复的歌，后面的副歌会对到前面那次上；不挑掉的话，后半首没了也看不出来
-fn in_order(mut parts: Vec<Part>) -> Vec<Part> {
+pub(crate) fn in_order(mut parts: Vec<Part>) -> Vec<Part> {
     parts.sort_by(|a, b| a.from.total_cmp(&b.from));
     let slack = 1.5;
     let mut best: Vec<(f32, Option<usize>)> = Vec::new();
@@ -221,11 +228,58 @@ fn compare(short: &Note, long: &Note, mut hits: Vec<(u32, i32)>) -> Option<Twin>
     let gone = (left_over(&short.waves, &in_short), left_over(&long.waves, &in_long));
     // 文件短的不一定声音少：有的后面是一大段静音。所以两边都算，取高的
     let share = 100.0 * found(&short.waves, &in_short).max(found(&long.waves, &in_long));
-    (score >= LOWEST).then_some(Twin { a: 0, b: 0, score, share, gone })
+    (score >= LOWEST).then_some(Twin { a: 0, b: 0, score, share, gone, speed_adjusted: false })
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 约 1% 的等比例变速会让原本同一时间差的记号散开。只在时长附近、
+/// 按时长比校正后仍有跨越半首的多个独立锚点时才补做逐刻核对。
+fn shifted(index: &Index, short: &Note, longer: &[f32]) -> Vec<usize> {
+    let seconds = short.song.seconds;
+    let start = longer.partition_point(|&s| s > seconds * 1.015);
+    let end = longer.partition_point(|&s| s >= seconds * 1.005);
+    if start >= end { return vec![]; }
+    let mut anchors = std::collections::HashMap::new();
+    for m in &short.marks {
+        let hits = index.get(m.kind);
+        let from = hits.partition_point(|&(f, _)| (f as usize) < start);
+        for &(f, at) in hits[from..].iter().take_while(|(f, _)| (*f as usize) < end) {
+            let file = f as usize;
+            let expected = m.at as f32 * longer[file] / seconds;
+            if (at as f32 - expected).abs() > 2.5 { continue; }
+            let (count, _, last) = anchors.entry(file).or_insert((1, m.at, m.at));
+            if m.at > *last {
+                *count += 1;
+                *last = m.at;
+            }
+        }
+    }
+    let mut candidates: Vec<_> = anchors.into_iter().filter_map(|(f, (count, first, last))|
+        (count >= 6 && (last - first) as f32 * TICK >= seconds / 2.0).then_some((std::cmp::Reverse(count), f))).collect();
+    candidates.sort_unstable();
+    candidates.into_iter().take(MOST).map(|(_, f)| f).collect()
+}
+
+/// 每个起伏按时间顺序最多用一次，静音不贡献分数。只接受全程相符的录音。
+fn compare_shifted(short: &Note, long: &Note) -> Option<Twin> {
+    let ratio = long.song.seconds / short.song.seconds;
+    let mut errors = Vec::new();
+    for (i, x) in short.waves.iter().enumerate() {
+        let j = (i as f32 * ratio).round() as usize;
+        let y = long.waves.get(j).copied().unwrap_or(0);
+        if *x != 0 || y != 0 { errors.push((*x ^ y).count_ones()); }
+    }
+    if errors.len() < PIECE * 2 { return None; }
+    let same = |chunk: &[u32]| chunk.iter().sum::<u32>() as f32 <= chunk.len() as f32 * 32.0 * CLOSE;
+    if !errors.chunks(PIECE).all(same) { return None; }
+    let score = 100.0 - 200.0 * errors.iter().sum::<u32>() as f32 / (errors.len() as f32 * 32.0);
+    let unmatched = errors.chunks(AROUND * 2).filter(|c| !same(c)).map(|c| c.len()).sum::<usize>();
+    let share = 100.0 * (errors.len() - unmatched) as f32 / errors.len() as f32;
+    let seconds = unmatched as f32 * WAVE_TICKS as f32 * TICK;
+    (score >= SAME && share >= 95.0).then_some(Twin { a: 0, b: 0, score, share, gone: (seconds, seconds * ratio), speed_adjusted: true })
 }
 
 pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &Control, prog: &Progress) -> Result<(Found, Vec<Twin>), Cancelled> {
@@ -261,6 +315,7 @@ pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &
     let mut ids: Vec<usize> = (0..list.len()).filter(|&i| notes[i].as_ref().is_some_and(|n| n.song.seconds >= SHORTEST)).collect();
     ids.sort_by(|&a, &b| of(b).song.seconds.total_cmp(&of(a).song.seconds).then(of(a).hash.cmp(&of(b).hash)));
     let sounds: Vec<&[Mark]> = ids.iter().map(|&i| of(i).marks.as_slice()).collect();
+    let lengths: Vec<_> = ids.iter().map(|&i| of(i).song.seconds).collect();
     prog.start(Phase::Matching, ids.len() as u64, 0);
     let index = Index::new(&sounds);
     let twins: Result<Vec<Vec<Twin>>, Cancelled> = (0..ids.len())
@@ -278,6 +333,15 @@ pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &
                 }
                 let found = compare(short, long, index.hits(&short.marks, file));
                 out.extend(found.map(|t| Twin { a: ids[n] as u32, b: ids[file as usize] as u32, ..t }));
+            }
+            for file in shifted(&index, short, &lengths[..n]) {
+                ctl.checkpoint()?;
+                let b = ids[file] as u32;
+                if out.iter().any(|t| t.b == b && t.score >= SAME && t.share >= 95.0) { continue; }
+                if let Some(twin) = compare_shifted(short, of(ids[file])) {
+                    out.retain(|t| t.b != b);
+                    out.push(Twin { a: ids[n] as u32, b, ..twin });
+                }
             }
             prog.done.fetch_add(1, Relaxed);
             Ok(out)
@@ -345,6 +409,26 @@ mod tests {
         // 中间剪掉一段的，前后两截都算
         assert_eq!(in_order(vec![part(60.0, 90.0, 50.0), part(0.0, 0.0, 60.0)]).len(), 2);
         assert!(in_order(vec![]).is_empty());
+    }
+
+    #[test]
+    fn speed_correction_needs_aligned_marks_and_matching_waves() {
+        let note = |seconds: f32, waves, marks| Note {
+            song: Song { seconds, ..Default::default() }, hash: [0; 32], sampled: false, links: 1, identity: None, waves, marks,
+        };
+        let waves = dice(11, 630);
+        let ratio = 40.4_f32 / 40.0;
+        let stretch = |i: usize| (i as f32 * ratio).round() as usize;
+        let marks = |long| (1..10).map(|n| Mark { kind: n, at: if long { stretch(n as usize * 120) as u32 } else { n * 120 } }).collect();
+        let short = note(40.0, waves.clone(), marks(false));
+        let mut stretched = vec![0; 650];
+        for (i, v) in waves.iter().enumerate() { stretched[stretch(i)] = *v; }
+        let mut long = note(40.4, stretched, marks(true));
+        let index = Index::new(&[&long.marks]);
+        assert_eq!(shifted(&index, &short, &[40.4]), [0]);
+        assert!(compare_shifted(&short, &long).unwrap().speed_adjusted);
+        long.waves.reverse();
+        assert!(compare_shifted(&short, &long).is_none());
     }
 
     #[test]

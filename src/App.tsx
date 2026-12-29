@@ -20,7 +20,9 @@ type Open =
   | { kind: "review"; items: r.PlannedItem[]; result: api.Result }
   | { kind: "confirm"; action: api.Action; plan: api.Plan; tab: api.Tab; losing: number; hidden: number; result: api.Result; items: r.PlannedItem[] }
   | { kind: "removed"; done: Extract<api.Finished, { kind: "removed" }> }
-  | { kind: "closing" };
+  | { kind: "closing"; job: "scan" | "remove" };
+
+type Startup = { job: "scan" | "remove"; ready: Promise<void>; stop: boolean };
 
 const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => samePath(x, b[i]));
 
@@ -43,6 +45,7 @@ export default function App() {
   const [adding, setAdding] = useState(false);
   const busy = loading || !settings || pending || saving || adding || status.busy !== null || status.finished !== null;
   const [watching, setWatching] = useState(0);
+  const starting = useRef<Startup | null>(null);
   const [open, setOpen] = useState<Open | null>(null);
   const [note, setNote] = useState<Note | null>(null);
   const [dropping, setDropping] = useState(false);
@@ -138,15 +141,29 @@ export default function App() {
   useEffect(() => {
     let alive = true;
     let timer = 0;
+    let retry = 200;
+    let interruption: Note | null = null;
     const look = async () => {
       try {
         const next = await api.jobStatus();
         if (!alive) return;
+        if (interruption) {
+          const prior = interruption;
+          setNote((n) => n === prior ? null : n);
+          interruption = null;
+          retry = 200;
+        }
         setStatus(next);
         if (next.busy) timer = window.setTimeout(look, 200);
         else if (!next.finished && watching > 0 && next.result_id !== now.current.result?.id) await load();
       } catch (e) {
-        if (alive) fail(e);
+        if (!alive) return;
+        if (!interruption) {
+          interruption = { text: "暂时无法读取任务进度，正在重试。" + String(e), bad: true };
+          setNote(interruption);
+        }
+        timer = window.setTimeout(look, retry);
+        retry = Math.min(3000, retry * 2);
       }
     };
     void look();
@@ -354,13 +371,17 @@ export default function App() {
 
   useEffect(() => {
     const listening = getCurrentWindow().onCloseRequested(async (event) => {
-      if (now.current.status.busy) {
+      const preventDuringJob = () => {
+        const job = starting.current?.job ?? now.current.status.busy;
+        if (!job) return false;
         event.preventDefault();
-        setOpen({ kind: "closing" });
-        return;
-      }
+        setOpen({ kind: "closing", job });
+        return true;
+      };
+      if (preventDuringJob()) return;
       try {
         await finishWrites();
+        preventDuringJob();
       } catch (e) {
         event.preventDefault();
         fail("目录检查、设置或勾选保存失败，窗口已保留。请核对后重新关闭。" + String(e));
@@ -371,11 +392,19 @@ export default function App() {
 
   const stopAndClose = async () => {
     try {
+      const startup = starting.current;
+      if (startup) {
+        startup.stop = true;
+        await api.stopJob();
+        await startup.ready;
+      }
       await api.stopJob();
       while ((await api.jobStatus()).busy) await new Promise((done) => setTimeout(done, 100));
       await finishWrites();
       await getCurrentWindow().destroy();
     } catch (e) {
+      // 停止请求也可能在启动回执之前失败，重新同步仍在运行的任务。
+      setWatching((n) => n + 1);
       setOpen(null);
       fail(e);
     }
@@ -423,20 +452,28 @@ export default function App() {
 
   // ---------- 动作 ----------
 
-  const start = async () => {
-    if (now.current.busy) return;
+  const launch = async (job: "scan" | "remove", begin: () => Promise<void>) => {
+    if (now.current.busy || starting.current) return;
+    // 从保存开始到启动回执到达都必须拦截关闭，不能只看上一次轮询。
+    const startup: Startup = { job, stop: false, ready: flush().then(() => startup.stop ? undefined : begin()) };
+    starting.current = startup;
     setPending(true);
     try {
-      await flush();
-      await api.startScan();
-      setStatus({ ...IDLE, busy: "scan" });
+      await startup.ready;
+      if (startup.stop) return;
+      const running = { ...IDLE, busy: job };
+      now.current.status = running;
+      setStatus(running);
       setWatching((n) => n + 1);
     } catch (e) {
+      setOpen((o) => o?.kind === "closing" ? null : o);
       fail(e);
     } finally {
+      starting.current = null;
       setPending(false);
     }
   };
+  const start = () => launch("scan", api.startScan);
 
   const ask = async (action: api.Action) => {
     if (!shown || now.current.busy || now.current.result !== shown || !sameScope(shown, now.current.settings!)) return;
@@ -470,17 +507,7 @@ export default function App() {
   const go = async (plan: api.Plan) => {
     if (!shown || now.current.busy || now.current.result !== shown || !sameScope(shown, now.current.settings!)) return;
     setOpen(null);
-    setPending(true);
-    try {
-      await flush();
-      await api.startRemove(plan.token);
-      setStatus({ ...IDLE, busy: "remove" });
-      setWatching((n) => n + 1);
-    } catch (e) {
-      fail(e);
-    } finally {
-      setPending(false);
-    }
+    await launch("remove", () => api.startRemove(plan.token));
   };
 
   const exportTable = async () => {
@@ -592,7 +619,7 @@ export default function App() {
       {open?.kind === "removed" && <Removed done={open.done} onClose={() => setOpen(null)} onLog={showLog} />}
       {open?.kind === "closing" && (
         <Dialog
-          title={status.busy === "remove" ? "正在删除，要停下并关闭吗？" : "正在扫描，要停下并关闭吗？"}
+          title={open.job === "remove" ? "正在删除，要停下并关闭吗？" : "正在扫描，要停下并关闭吗？"}
           onClose={() => setOpen(null)}
           actions={
             <>
@@ -606,7 +633,7 @@ export default function App() {
           }
         >
           <p>
-            {status.busy === "remove"
+            {open.job === "remove"
               ? `处理完手上这一个就停，剩下的不会动。已经${ACTION_NAMES.recycle}或删掉的有记录可查。`
               : "下次扫描时会重新核对缓存。"}
           </p>

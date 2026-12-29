@@ -97,7 +97,7 @@ export interface Item {
   /** 音乐：有几秒是要留的那份没有的、少几秒；音质比它好；曲子一样但录音不同 */
   song?: { seconds: number; kbps: number; codec: string; lossless: boolean; only: number; lacks: number; better: boolean; other: boolean; tracks?: number; track_warning?: string | null };
   /** 安装包：和要留的那份比是新是旧；主版本不同；文件名对不上 */
-  setup?: { name: string; version: string; age: "older" | "same" | "newer" | "unknown"; major: boolean; renamed: boolean };
+  setup?: { name: string; version: string; age: "older" | "same" | "newer" | "unknown"; major: boolean; renamed: boolean; machine_warning?: string };
 }
 
 export interface Group {

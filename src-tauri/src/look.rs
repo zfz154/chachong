@@ -150,7 +150,7 @@ fn look_at_image(c: &Candidate) -> Result<(Look, Vec<Detail>, HandleInfo), Fail>
     file.read_to_end(&mut bytes)?;
     unchanged(&info, &handle_info(&file)?)?;
     drop(file);
-    let picture::ScanImage { pixels, full: (width, height), frames, pixel_hash, alpha, cover, frame_ms, loops, color_profile, flat_graphic, motion, annotation, resolution, unverified_frames } =
+    let picture::ScanImage { pixels, full: (width, height), frames, pixel_hash, float_pixels, alpha, cover, frame_ms, loops, color_profile, flat_graphic, motion, annotation, resolution, unverified_frames } =
         picture::inspect(&bytes, similar::SIDE as u32).ok_or(Fail::Reason(Reason::NoPicture))?;
     if width.min(height) < TINY {
         return Err(Fail::Ignore);
@@ -162,7 +162,7 @@ fn look_at_image(c: &Candidate) -> Result<(Look, Vec<Detail>, HandleInfo), Fail>
         sampled: false,
         links: info.links,
         identity: info.identity.map(|i| (i.volume, i.id)),
-        media: Media { width, height, frames, alpha, cover, frame_ms, loops, color_profile, flat_graphic, motion, annotation, resolution, unverified_frames, ..Default::default() },
+        media: Media { width, height, frames, float_pixels, alpha, cover, frame_ms, loops, color_profile, flat_graphic, motion, annotation, resolution, unverified_frames, ..Default::default() },
         marks: vec![detail.mark()],
     };
     Ok((look, vec![detail], info))

@@ -95,6 +95,82 @@ fn appdata_alias_does_not_hide_similar_documents() {
 }
 
 #[test]
+fn keeper_link_counts_distinguish_our_own_names_from_external_changes() {
+    for external in [false, true] {
+        let lab = Lab::new("links-rechecked");
+        for dir in ["left", "right"] {
+            let file = lab.write(&format!("{dir}/keep.bin"), b"same bytes");
+            fs::hard_link(verbatim(&file), verbatim(&lab.path(&format!("{dir}/copy.bin")))).unwrap();
+        }
+        let s = lab.scan(&["."]);
+        let mut keys: Vec<_> = s.files.iter().enumerate().filter(|(_, f)| f.name == "copy.bin")
+            .map(|(i, _)| i as u32).collect();
+        assert_eq!(keys.len(), 2);
+        if external { keys.truncate(1); }
+        let plan = remove::plan(&s, &keys, Action::Delete);
+        assert_eq!(plan.keys(), keys);
+        if external {
+            let keep = s.files.iter().enumerate().find(|(_, f)| f.phys != s.files[keys[0] as usize].phys).unwrap().0;
+            fs::hard_link(verbatim(&s.file_path(keep as u32)), verbatim(&lab.path("new-name.bin"))).unwrap();
+        }
+        let out = execute(&lab, &s, &plan);
+        assert_eq!(out.files, if external { 0 } else { 2 }, "{:?}", out.problems);
+        for dir in ["left", "right"] {
+            assert!(lab.exists(&format!("{dir}/keep.bin")));
+            assert_eq!(lab.exists(&format!("{dir}/copy.bin")), external);
+        }
+    }
+}
+
+#[test]
+fn nested_project_selection_preserves_only_explicit_document_scope() {
+    use chachong_lib::{model::Mode, scan::check_roots};
+    let lab = Lab::new("project-nested");
+    let words = "按合同约定，收到材料验收合格后，甲方于五日内完成工程款支付。".repeat(10);
+    lab.write("root/project/Cargo.toml", b"# test");
+    lab.write("root/project/selected/one.txt", words.as_bytes());
+    lab.write("root/project/selected/sub/two.txt", format!("{words}尾款另计").as_bytes());
+    lab.write("root/project/not-selected/other.txt", format!("{words}款项结清").as_bytes());
+    for roots in [["root", "root/project/selected"], ["root/project/selected", "root"]] {
+        assert_eq!(check_roots(Mode::Find, &roots.map(|r| lab.path(r))).unwrap().len(), 2);
+        let snap = lab.scan(&roots);
+        assert_eq!(snap.roots.len(), 1);
+        assert_eq!(snap.stats.files, 4);
+        assert_eq!(snap.stats.docs, Some(2));
+        assert_eq!(snap.stats.excluded_docs, 1);
+        assert_eq!(view(&snap).docs[0].items.len(), 2);
+    }
+    assert!(view(&lab.scan(&["root"])).docs.is_empty());
+}
+
+#[test]
+fn exact_clone_cannot_reintroduce_uncompared_documents_after_delete() {
+    for dir in [".cache", "project"] {
+        let lab = Lab::new("private-clone");
+        let words = "工程材料验收通过后，承包方负责设备调试并保证配件质量。".repeat(12);
+        lab.write(&format!("{dir}/backup.txt"), words.as_bytes());
+        if dir == "project" { lab.write("project/Cargo.toml", b"# test"); }
+        lab.write("ordinary/one.txt", words.as_bytes());
+        lab.write("ordinary/two.txt", format!("{words}另附结算清单").as_bytes());
+        let mut s = lab.scan(&["."]);
+        let v = view(&s);
+        let g = &v.docs[0];
+        assert_eq!(g.items.len(), 2);
+        let all: Vec<_> = g.items.iter().map(|i| i.key).collect();
+        assert!(remove::plan_similar(&s, &v.docs, &all, Action::Delete).is_empty());
+        let key = g.items.iter().find(|i| i.name == "one.txt").unwrap().key;
+        let p = remove::plan(&s, &[key], Action::Delete);
+        assert_eq!(p.summary.guarded_only, 1);
+        let done = execute(&lab, &s, &p);
+        assert_eq!(done.files, 1);
+        remove::apply(&mut s, &done);
+        assert!(view(&s).docs.is_empty());
+        assert!(view(&lab.scan(&["."])).docs.is_empty());
+        assert!(lab.exists("ordinary/two.txt") && lab.exists(&format!("{dir}/backup.txt")));
+    }
+}
+
+#[test]
 fn mixed_program_and_project_markers_are_order_independent() {
     for dll in ["aaa.dll", "zzz.dll"] {
         let lab = Lab::new("multiple-markers");
