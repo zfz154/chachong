@@ -7,7 +7,7 @@ use crate::winfs::{join, Reason};
 /// 没有上级文件夹（扫描的起点）
 pub const NO_PARENT: u32 = u32::MAX;
 /// 快照格式版本，结构有不兼容的改动时加一
-pub const SNAPSHOT_VERSION: u32 = 5;
+pub const SNAPSHOT_VERSION: u32 = 6;
 
 pub type Hash = [u8; 32];
 
@@ -26,6 +26,8 @@ pub enum Mode {
 #[serde(rename_all = "snake_case")]
 pub enum Protect {
     Program,
+    /// 同时有 EXE 和配置文件，保护默认勾选，但仍允许识别安装包版本。
+    Portable,
     Project,
     AppData,
 }
@@ -39,6 +41,15 @@ pub struct DirRec {
     pub protect: Option<Protect>,
     /// 下载、桌面这类公共位置里散放着程序文件：只保护程序文件本身
     pub loose_program: bool,
+}
+
+/// NTFS 扩展属性独立于具名流。只保存摘要，不保存属性原文。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Default)]
+pub enum EaState {
+    Empty,
+    Present(Hash),
+    #[default]
+    Unknown,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -58,6 +69,8 @@ pub struct FileRec {
     /// 有附加数据流或无法确认时不自动勾选，删除时重新逐流核验。
     #[serde(default)]
     pub streams: Option<Vec<String>>,
+    #[serde(default)]
+    pub ea: EaState,
     #[serde(default)]
     pub gone: bool,
 }
@@ -102,6 +115,13 @@ pub struct Media {
     pub loops: Option<u32>,
     #[serde(default)]
     pub color_profile: Option<Hash>,
+    /// 只存说明、EXIF 等元数据的摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<Hash>,
+    #[serde(default)]
+    pub motion: bool,
+    #[serde(default)]
+    pub chapters: bool,
     #[serde(default)]
     pub flat_graphic: bool,
     /// 单帧图非全不透明时，完整透明度通道的摘要
@@ -226,6 +246,9 @@ pub struct Skip {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Stats {
     pub files: u64,
+    /// 本轮扫描后已经处理或已确认缺失的文件。
+    #[serde(default)]
+    pub removed: u64,
     pub folders: u64,
     pub bytes: u64,
     pub seconds: f64,

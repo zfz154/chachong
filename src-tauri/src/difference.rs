@@ -155,17 +155,42 @@ impl Doc {
         self.text[self.units[at].text.0..self.units[at].text.1].trim()
     }
 
-    /// 这几句的文字，对方没有的字单独标出来
-    fn side(&self, units: std::ops::Range<usize>) -> Side {
-        if units.is_empty() {
-            return Side::default();
+    /// 长段落以不同字词为锚点，每个片段留出上下文，不能把末尾改价截掉。
+    fn sides(&self, units: std::ops::Range<usize>) -> Vec<Side> {
+        if units.is_empty() { return vec![]; }
+        let origin = self.units[units.start].text.0;
+        let end = self.units[units.end - 1].text.1;
+        let mut cursor = origin;
+        let mut parts = Vec::new();
+        while cursor < end && parts.len() <= MOST_PLACES {
+            let first = self.tokens.partition_point(|t| t.end as usize <= cursor);
+            let last = self.units[units.end - 1].words.1;
+            let changed = (first..last).find(|&i| !self.covered[i]);
+            if changed.is_none() && !parts.is_empty() { break; }
+            let mut start = cursor;
+            if self.text[cursor..end].chars().nth(MOST_CHARS).is_some() {
+                if let Some(i) = changed {
+                    let at = cursor.max(self.tokens[i].start as usize);
+                    if let Some((offset, _)) = self.text[cursor..at].char_indices().rev().nth(CONTEXT) {
+                        start += offset;
+                    }
+                }
+            }
+            cursor = self.text[start..end].char_indices().nth(MOST_CHARS).map_or(end, |(i, _)| start + i);
+            let mut side = self.side(start, cursor);
+            if start > origin {
+                side.pieces.insert(0, Piece { text: "……".into(), only: false });
+            }
+            parts.push(side);
         }
+        if let Some(last) = parts.last_mut() {
+            last.more = self.text[cursor..end].chars().filter(|c| !c.is_whitespace()).count();
+        }
+        parts
+    }
+
+    fn side(&self, start: usize, end: usize) -> Side {
         let mut side = Side::default();
-        let (start, mut end) = (self.units[units.start].text.0, self.units[units.end - 1].text.1);
-        if let Some((cut, _)) = self.text[start..end].char_indices().nth(MOST_CHARS) {
-            side.more = self.text[start + cut..end].chars().filter(|c| !c.is_whitespace()).count();
-            end = start + cut;
-        }
         let mut at = start;
         let mut push = |from: usize, to: usize, only: bool| {
             if from < to {
@@ -175,11 +200,11 @@ impl Doc {
                 }
             }
         };
-        let first = self.units[units.start].words.0;
+        let first = self.tokens.partition_point(|t| t.end as usize <= start);
         let mut before = None;
         for (t, covered) in self.tokens[first..].iter().zip(&self.covered[first..]) {
-            let (from, to) = (t.start as usize, t.end as usize);
-            if to > end {
+            let (from, to) = ((t.start as usize).max(start), (t.end as usize).min(end));
+            if from >= end {
                 break;
             }
             // 夹在中间的标点，跟着两边走
@@ -196,9 +221,12 @@ impl Doc {
 pub fn compare(a: String, b: String) -> Difference {
     let (mut a, mut b) = (Doc::new(a), Doc::new(b));
     (a.covered, b.covered) = covered(&Sheet::new(&a.tokens), &Sheet::new(&b.tokens));
-    let keys = |d: &Doc| d.units.iter().map(|u| u.key).collect::<Vec<u64>>();
+    // 逐句对齐必须尊重逐词覆盖。重复句删去一份时，不能将已判为独有的那份再配给另一边。
+    let keys = |d: &Doc, side: u8| d.units.iter().map(|u|
+        (u.key, if d.only(u.words) == 0 { 0 } else { side })
+    ).collect::<Vec<_>>();
     let deadline = Instant::now() + Duration::from_secs(3);
-    let ops = textdiff::capture_diff_slices_deadline(Algorithm::Patience, &keys(&a), &keys(&b), Some(deadline));
+    let ops = textdiff::capture_diff_slices_deadline(Algorithm::Patience, &keys(&a, 1), &keys(&b, 2), Some(deadline));
     let mut out = Difference { a: a.whole(), b: b.whole(), places: vec![], more_places: 0, moved: 0 };
     for op in ops.iter().filter(|op| !matches!(op, DiffOp::Equal { .. })) {
         let (x, y) = (op.old_range(), op.new_range());
@@ -214,12 +242,22 @@ pub fn compare(a: String, b: String) -> Difference {
         let before = x.start.checked_sub(1).map_or("", |u| a.text[a.units[u].text.0..a.units[u].text.1].trim());
         let skip = before.chars().count().saturating_sub(CONTEXT);
         let chapter = if y.is_empty() { a.chapter(x.start) } else { b.chapter(y.start) };
-        out.places.push(Place {
-            chapter: chapter.to_string(),
-            before: before.chars().skip(skip).collect(),
-            a: a.side(x),
-            b: b.side(y),
-        });
+        let (left, right) = (a.sides(x), b.sides(y));
+        let n = left.len().max(right.len());
+        let mut left = left.into_iter();
+        let mut right = right.into_iter();
+        for page in 0..n {
+            if out.places.len() == MOST_PLACES {
+                out.more_places += n - page;
+                break;
+            }
+            out.places.push(Place {
+                chapter: chapter.to_string(),
+                before: if page == 0 { before.chars().skip(skip).collect() } else { String::new() },
+                a: left.next().unwrap_or_default(),
+                b: right.next().unwrap_or_default(),
+            });
+        }
     }
     out
 }

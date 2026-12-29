@@ -150,19 +150,19 @@ fn look_at_image(c: &Candidate) -> Result<(Look, Vec<Detail>, HandleInfo), Fail>
     file.read_to_end(&mut bytes)?;
     unchanged(&info, &handle_info(&file)?)?;
     drop(file);
-    let picture::ScanImage { pixels, full: (width, height), frames, pixel_hash, alpha, cover, frame_ms, loops, color_profile, flat_graphic } =
+    let picture::ScanImage { pixels, full: (width, height), frames, pixel_hash, alpha, cover, frame_ms, loops, color_profile, flat_graphic, motion, annotation } =
         picture::inspect(&bytes, similar::SIDE as u32).ok_or(Fail::Reason(Reason::NoPicture))?;
     if width.min(height) < TINY {
         return Err(Fail::Ignore);
     }
-    let detail = Detail::new(&pixels);
+    let detail = Detail::image(pixels);
     let look = Look {
         hash: *blake3::hash(&bytes).as_bytes(),
         pixel_hash,
         sampled: false,
         links: info.links,
         identity: info.identity.map(|i| (i.volume, i.id)),
-        media: Media { width, height, frames, alpha, cover, frame_ms, loops, color_profile, flat_graphic, ..Default::default() },
+        media: Media { width, height, frames, alpha, cover, frame_ms, loops, color_profile, flat_graphic, motion, annotation, ..Default::default() },
         marks: vec![detail.mark()],
     };
     Ok((look, vec![detail], info))
@@ -171,13 +171,23 @@ fn look_at_image(c: &Candidate) -> Result<(Look, Vec<Detail>, HandleInfo), Fail>
 /// 按总时长 `seconds` 均匀取几个时刻的画面
 fn moments(path: &str, seconds: f32, ctl: &Control) -> Result<Vec<Detail>, VideoFail> {
     let side = similar::SIDE as u32;
-    (0..MOMENTS)
+    let mut details = (0..MOMENTS)
         .map(|i| {
             ctl.checkpoint().map_err(|_| VideoFail::Cancelled)?;
             let at = seconds as f64 * (i as f64 + 0.5) / MOMENTS as f64;
             Ok(Detail::new(&video::frame(path, at, side, side, ctl)?))
         })
-        .collect()
+        .collect::<Result<Vec<_>, VideoFail>>()?;
+    // 固定采样恰好落在黑场时，在对应区间另选位置，让初筛仍有机会找回候选。
+    if details.iter().filter(|d| !d.mark().plain()).count() < 3 {
+        for (i, d) in details.iter_mut().enumerate() {
+            if !d.mark().plain() { continue; }
+            ctl.checkpoint().map_err(|_| VideoFail::Cancelled)?;
+            let at = seconds as f64 * (i as f64 + 0.25) / MOMENTS as f64;
+            *d = Detail::new(&video::frame(path, at, side, side, ctl)?);
+        }
+    }
+    Ok(details)
 }
 
 fn look_at_video(c: &Candidate, ctl: &Control) -> Result<(Look, Vec<Detail>, HandleInfo), Fail> {
@@ -186,10 +196,11 @@ fn look_at_video(c: &Candidate, ctl: &Control) -> Result<(Look, Vec<Detail>, Han
     if info.size != c.size {
         return Err(Fail::Reason(Reason::Changed));
     }
-    if c.path.to_ascii_lowercase().ends_with("ts") {
-        // .ts 也可能是程序代码，真的视频在固定位置有 0x47
-        let mut start = [0u8; 5];
-        if file.read(&mut start)? < 5 || (start[0] != 0x47 && start[4] != 0x47 && !start.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])) {
+    if c.path.to_ascii_lowercase().ends_with(".ts") {
+        // 仅 .ts 可能是 TypeScript。还要兼顾扩展名不符的 MP4 和 Matroska。
+        let mut start = [0u8; 12];
+        if file.read(&mut start)? < 5 || (start[0] != 0x47 && start[4] != 0x47
+            && !start.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) && &start[4..8] != b"ftyp") {
             return Err(Fail::Ignore);
         }
         file = winfs::open_for_scan(&c.path)?;
@@ -350,7 +361,7 @@ pub(crate) fn look(kind: Kind, list: &[Candidate], volumes: &[Volume], cache: &C
     prog.start(Phase::Matching, left.len() as u64, 0);
     let batch = ROOM / Detail::BYTES / if kind == Kind::Video { MOMENTS } else { 1 };
     let mut rest = left.as_slice();
-    let mut overview = HashMap::<u32, Vec<u8>>::new();
+    let mut overview = HashMap::<u32, video::Overview>::new();
     while !rest.is_empty() {
         // 一批只读内存放得下的那么多
         let mut missing: BTreeSet<Key> = BTreeSet::new();
@@ -389,7 +400,7 @@ pub(crate) fn look(kind: Kind, list: &[Candidate], volumes: &[Volume], cache: &C
                 ctl.checkpoint()?;
                 let (a, b) = keys(pair);
                 let mut score = details.get(&a).zip(details.get(&b)).map(|(a, b)| match kind {
-                    Kind::Image => (similar::compare(&a[0], &b[0]), 0),
+                    Kind::Image => (similar::compare(&a[0], &b[0]), u8::from(similar::local_change(&a[0], &b[0]))),
                     _ => similar::compare_frames(a, b),
                 });
                 if let Some((first, _)) = score.filter(|(s, _)| *s >= similar::LOWEST && of(pair.0).media.frames > 1) {
@@ -414,11 +425,12 @@ pub(crate) fn look(kind: Kind, list: &[Candidate], volumes: &[Volume], cache: &C
                         match video::overview(&list[id as usize].path, ctl) {
                             Ok(data) => { entry.insert(data); }
                             Err(VideoFail::Cancelled) => return Err(Cancelled),
-                            Err(_) => { entry.insert(Vec::new()); }
+                            Err(_) => { entry.insert(video::Overview::default()); }
                         }
                     }
                 }
-                *mask = video::different_intervals(&overview[a], &overview[b]);
+                let (x, y) = (&of(*a).media, &of(*b).media);
+                *mask = video::different_intervals(&overview[a], &overview[b], (x.width, x.height) == (y.width, y.height));
             }
         }
         cache.save_scores(scored.iter().map(|&(a, b, score, d)| (&of(a).hash, &of(b).hash, score, d)));

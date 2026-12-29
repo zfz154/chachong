@@ -101,6 +101,104 @@ fn the_last_copy_is_never_removed() {
 }
 
 #[test]
+fn ntfs_attributes_do_not_disappear_with_the_main_stream() {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::IO::IO_STATUS_BLOCK;
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSetEaFile(handle: std::os::windows::io::RawHandle, status: *mut IO_STATUS_BLOCK, data: *const u8, length: u32) -> i32;
+    }
+    let lab = Lab::new("extended-attribute");
+    lab.write("A/a.dat", b"main data");
+    let b = lab.write("B/b.dat", b"main data");
+    let s = lab.compare("A", "B");
+    let p = remove::plan(&s,&[key(&lab,&s,"B/b.dat")],Action::Delete);
+    assert_eq!(p.summary.files,1);
+    {
+        let file = fs::OpenOptions::new().write(true).open(&b).unwrap();
+        let mut status = IO_STATUS_BLOCK::default();
+        // 一项自造的 FILE_FULL_EA_INFORMATION，属性名 TEST，值为 note。
+        let ea = b"\0\0\0\0\0\x04\x04\0TEST\0note";
+        let rc = unsafe { NtSetEaFile(file.as_raw_handle(), &mut status, ea.as_ptr(), ea.len() as u32) };
+        assert_eq!(rc,0);
+    }
+    let out = remove::execute(&s,&p,&Control::default(),&Progress::default(),&mut Log::open(Path::new(&lab.path("test.csv"))));
+    assert!(out.files == 0 && lab.exists("B/b.dat"));
+    let s = lab.compare("A", "B");
+    assert_eq!(s.stats.sides[1].streams,1);
+    assert!(view(&s).groups[0].items.iter().all(|i| !i.tick));
+    for action in [Action::Delete,Action::Recycle] {
+        assert!(remove::plan(&s,&[key(&lab,&s,"B/b.dat")],action).is_empty());
+    }
+}
+
+#[test]
+fn stale_backup_is_warned_at_confirmation_and_guarded_afterwards() {
+    let lab = Lab::new("last-copy");
+    let photo=jpg(5,600,450);
+    let a=lab.write("current.jpg",&photo);
+    let b=lab.write("backup.jpg",&photo);
+    lab.write("large.jpg",&jpg(5,1200,900));
+    let s=lab.scan(&["."]);
+    let v=view(&s);
+    let chosen=key(&lab,&s,"current.jpg");
+    let prepare=|action| remove::plan_similar(&s,&v.images,&[chosen],action);
+    for action in [Action::Recycle,Action::Delete] {
+        let p=prepare(action);
+        assert_eq!(p.keys(),[chosen]);
+        assert!(p.last_copies(&s).is_empty());
+        let mut wrong=photo.clone();
+        wrong[100]^=1;
+        fs::write(&b,&wrong).unwrap();
+        let new_plan=prepare(action);
+        assert_eq!(new_plan.last_copies(&s),[chosen]);
+        let out=remove::execute(&s,&p,&Control::default(),&Progress::default(),&mut Log::open(Path::new(&lab.path("test.csv"))));
+        assert_eq!(out.files,0);
+        assert!(out.problems[0].reason.contains("最后一份"));
+        assert_eq!(fs::read(&a).unwrap(),photo);
+        fs::write(&b,&photo).unwrap();
+    }
+}
+
+#[test]
+fn resumed_exclusion_is_checked_before_planning_and_before_deleting() {
+    use chachong_lib::scan::{scan,Request};
+    let lab=Lab::new("restored-exclusion");
+    lab.write("A/file.bin",b"data");
+    lab.write("B/file.bin",b"data");
+    let req=Request { mode:Mode::Compare, roots:vec![lab.path("A"),lab.path("B")],exclude:vec![lab.path("skip")],
+        images:false,videos:false,docs:false,clips:false,songs:false,ai:false,setups:false };
+    let s=scan(&req,&memory(),&Control::default(),&Progress::default()).unwrap();
+    let id=key(&lab,&s,"B/file.bin");
+    let p=remove::plan(&s,&[id],Action::Delete);
+    assert_eq!(p.keys(),[id]);
+    lab.junction("skip","B");
+    assert!(remove::plan(&s,&[id],Action::Delete).is_empty());
+    let out=remove::execute(&s,&p,&Control::default(),&Progress::default(),&mut Log::open(Path::new(&lab.path("test.csv"))));
+    assert_eq!(out.files,0);
+    assert!(out.problems[0].reason.contains("排除"));
+    assert!(lab.exists("B/file.bin"));
+}
+
+#[test]
+fn another_keeper_can_cover_the_named_stream_and_totals_follow_deletion() {
+    let lab=Lab::new("second-stream-copy");
+    for (name, note) in [("A/1.dat","different"),("A/2.dat","same"),("B/3.dat","same")] {
+        let p=lab.write(name,b"data");
+        fs::write(verbatim(&format!("{p}:annotation")),note).unwrap();
+    }
+    let mut s=lab.compare("A","B");
+    let out=run(&lab,&mut s,&["B/3.dat"],Action::Delete);
+    assert_eq!(out.files,1,"{out:?}");
+    assert_eq!(fs::read(verbatim(&lab.path("A/2.dat:annotation"))).unwrap(),b"same");
+    assert_eq!((s.stats.files,s.stats.bytes,s.stats.removed),(2,8,1));
+    assert_eq!(s.stats.sides[1].files,0);
+    assert!(s.stats.sides.iter().all(|side|side.matched==0 && side.streams==0));
+    remove::apply(&mut s,&out);
+    assert_eq!(s.stats.removed,1);
+}
+
+#[test]
 fn media_backups_are_not_similar_targets_and_last_copies_are_reported() {
     let lab = Lab::new("mixed-alias");
     let data = jpg(4, 480, 360);

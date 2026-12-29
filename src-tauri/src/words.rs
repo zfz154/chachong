@@ -158,7 +158,30 @@ fn word_part(xml: &[u8], out: &mut String) -> Option<()> {
     let mut fallback = 0;
     let mut inside = false;
     loop {
-        match reader.read_event().ok()? {
+        let event = reader.read_event().ok()?;
+        if let Event::Start(e) | Event::Empty(e) = &event {
+            if fallback == 0 && e.local_name().as_ref() == "sym" {
+                let mut font = String::new();
+                let mut code = None;
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "font" => font = attr.value.to_ascii_lowercase(),
+                        "char" => code = u32::from_str_radix(&attr.value, 16).ok(),
+                        _ => {}
+                    }
+                }
+                if let Some(code) = code {
+                    let c = match (font.as_str(), code) {
+                        ("wingdings", 0xF0FE | 0xFE) => '☑',
+                        ("wingdings", 0xF0A8 | 0xA8) => '□',
+                        ("wingdings", 0xF0FC | 0xFC) => '✓',
+                        _ => char::from_u32(code)?,
+                    };
+                    out.push(c);
+                }
+            }
+        }
+        match event {
             Event::Start(e) => match e.local_name().as_ref() {
                 "Fallback" => fallback += 1,
                 "tab" if fallback == 0 => out.push('\t'),
@@ -314,7 +337,7 @@ fn join_wrapped(text: &str) -> String {
         let next = lines.get(i + 1);
         let ended = line.ends_with(['。', '！', '？', '…', '”', '」', '』', '.', '!', '?', ':', '：', ';', '；', '"']);
         let new_paragraph = next.is_none_or(|n| n.starts_with(['\u{3000}', '\t']) || n.starts_with("  "));
-        if wraps && !ended && !new_paragraph && widths[i] * 5 >= full * 4 {
+        if wraps && !ended && !new_paragraph && !line.contains('\t') && widths[i] * 5 >= full * 4 {
             let (a, b) = (line.chars().last().unwrap(), next.unwrap().trim_start().chars().next().unwrap());
             if a == '-' && b.is_lowercase() {
                 out.pop();
@@ -337,6 +360,8 @@ pub struct Token {
     pub end: u32,
     /// 后面有句末标点或独立段落。行内折行不改变句子。
     pub ends: bool,
+    /// 制表符分隔的行结束，避免把相邻条目的价格和序号拼在一起。
+    pub table_end: bool,
 }
 
 pub fn mix(mut h: u64) -> u64 {
@@ -350,11 +375,11 @@ pub fn mix(mut h: u64) -> u64 {
 /// 只有数值后面的计量单位才区分大小写。普通的 "12 Items" 与 "12 items" 仍等价。
 fn measurement(rest: &str) -> bool {
     let symbol = |s: &str| matches!(s,
-        "W" | "Wh" | "V" | "VA" | "VAh" | "var" | "varh" | "A" | "Ah" | "Hz" | "Ω" |
+        "W" | "Wh" | "V" | "VA" | "VAh" | "var" | "varh" | "Var" | "Varh" | "VAR" | "A" | "Ah" | "Hz" | "Ω" | "Ω" |
         "m" | "g" | "s" | "L" | "K" | "Pa" | "N" | "J" | "C" | "F" | "S" | "H" | "T" |
-        "Wb" | "B" | "bit" | "bps" | "mol" | "cd" | "lm" | "lx" | "dB");
+        "Wb" | "B" | "b" | "bit" | "bps" | "mol" | "cd" | "lm" | "lx" | "dB");
     let word: String = rest.chars().take(6).map(half_width)
-        .take_while(|&c| c.is_ascii_alphabetic() || matches!(c, 'Ω' | 'μ' | 'µ')).collect();
+        .take_while(|&c| c.is_ascii_alphabetic() || matches!(c, 'Ω' | 'Ω' | 'μ' | 'µ')).collect();
     let mut chars = word.chars();
     symbol(&word) || chars.next().is_some_and(|p| "qryzafpnμµumcdhkKMGTPEZYRQ".contains(p))
         && symbol(chars.as_str())
@@ -368,8 +393,14 @@ pub fn tokens(text: &str) -> Vec<Token> {
     let mut out: Vec<Token> = Vec::with_capacity(text.len() / 3);
     let mut open = false;
     let mut unit = false;
+    let mut table = false;
     let horizontal = |c: char| c.is_whitespace() && !matches!(c, '\n' | '\r' | '\t');
     for (at, c) in text.char_indices() {
+        if c == '\t' { table = true; }
+        if c == '\n' && table {
+            if let Some(t) = out.last_mut() { t.table_end = true; }
+            table = false;
+        }
         let period = c == '.' && text[at + 1..].chars().next().is_none_or(char::is_whitespace);
         let paragraph = c == '\n' && text[at + 1..].starts_with('\n');
         if period || paragraph || "。！？!?；;…".contains(c) {
@@ -393,22 +424,28 @@ pub fn tokens(text: &str) -> Vec<Token> {
         }
         let next_number = || text[end as usize..].chars().next().is_some_and(char::is_numeric);
         let after_number = open && text[..at].chars().next_back().is_some_and(char::is_numeric);
+        // 比较符、选框、算式运算符具有独立语义，即使后面接的是变量或负号。
+        let symbol = "☑☒☐□■✓✔✗✘√×÷℃℉°′″≦≧≈≡≮≯".contains(c)
+            || matches!(c, '\u{e000}'..='\u{f8ff}');
         let sign = "+-±≤≥≠<>=¥$€£".contains(c) && {
             let rest = &text[end as usize..];
             let value = if matches!(c, '<' | '>') { rest.strip_prefix(['=', '＝']).unwrap_or(rest) } else { rest };
-            value.trim_start_matches(horizontal).chars().next().is_some_and(char::is_numeric)
+            let next = value.trim_start_matches(horizontal).chars().next().map(half_width);
+            "≤≥≠<>=".contains(c)
+                || next.is_some_and(|n| n.is_numeric() || "+-−±¥￥$€£".contains(n))
+                || "¥$€£".contains(c) && after_number
         };
         let separator = matches!(c, '.' | ',') && after_number && next_number();
         let suffix = matches!(c, '%' | '‰' | '‱') && open
             && text[..at].trim_end_matches(horizontal).chars().next_back().is_some_and(char::is_numeric);
-        if !c.is_alphanumeric() && !sign && !separator && !suffix {
+        if !c.is_alphanumeric() && !sign && !separator && !suffix && !symbol {
             open = false;
-        } else if stands_alone(c) {
-            out.push(Token { hash: mix(c as u64 + 1), start: at as u32, end, ends: false });
+        } else if stands_alone(c) || symbol {
+            out.push(Token { hash: mix(c as u64 + 1), start: at as u32, end, ends: false, table_end: false });
             open = false;
         } else {
             if !open || sign {
-                out.push(Token { hash: 7, start: at as u32, end, ends: false });
+                out.push(Token { hash: 7, start: at as u32, end, ends: false, table_end: false });
                 unit = c.is_alphabetic() && text[..at].trim_end_matches(horizontal).chars().next_back().is_some_and(char::is_numeric)
                     && measurement(&text[at..]);
                 open = true;
@@ -426,6 +463,9 @@ pub fn tokens(text: &str) -> Vec<Token> {
             last.end = end;
             if suffix { open = false; }
         }
+    }
+    if table {
+        if let Some(t) = out.last_mut() { t.table_end = true; }
     }
     out
 }

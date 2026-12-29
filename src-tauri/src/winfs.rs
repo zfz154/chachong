@@ -303,8 +303,10 @@ fn change_number(file: &File) -> Option<i64> {
 
 pub(crate) fn cache_stamp(path: &str) -> u64 {
     let read = || -> Option<u64> {
-        // 只读文件属性能绕过独占锁，不能以此判断文件仍可读取。
-        let file = open_for_scan(path).ok()?;
+        // 写句柄或可写映射尚未刷新时，USN 也可能没变。此时不复用旧缓存；
+        // 真正扫描仍允许共享写入，不长时间占用文件。
+        let file = OpenOptions::new().read(true).share_mode(SHARE_READ | SHARE_DELETE)
+            .open(verbatim(path)).ok()?;
         let id = handle_info(&file).ok()?.identity?;
         let usn = change_number(&file)?;
         let mut basic = FILE_BASIC_INFO::default();
@@ -353,6 +355,44 @@ pub fn final_path(file: &File) -> io::Result<String> {
             return Ok(plain(&text));
         }
         buf.resize(n + 1, 0);
+    }
+}
+
+// Win32 的 FindFirstStreamW 不返回扩展属性，需另外查询 FILE_FULL_EA_INFORMATION。
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryEaFile(file: HANDLE, status: *mut windows::Win32::System::IO::IO_STATUS_BLOCK,
+        buffer: *mut c_void, length: u32, single: u8, list: *const c_void,
+        list_length: u32, index: *const u32, restart: u8) -> i32;
+}
+
+pub fn extended_attributes(file: &File) -> crate::model::EaState {
+    use crate::model::EaState;
+    let query = |buf: &mut [u8]| {
+        let mut status = windows::Win32::System::IO::IO_STATUS_BLOCK::default();
+        // 仅传入本程序以同步方式打开的文件。缓冲区在查询完成前始终有效。
+        let code = unsafe {
+            NtQueryEaFile(HANDLE(file.as_raw_handle()), &mut status, buf.as_mut_ptr().cast(),
+                buf.len() as u32, 0, std::ptr::null(), 0, std::ptr::null(), 1)
+        };
+        (code as u32, status.Information)
+    };
+    let mut small = [0u8; 256];
+    let (code, size) = query(&mut small);
+    match code {
+        // STATUS_NO_EAS_ON_FILE, STATUS_EAS_NOT_SUPPORTED, STATUS_NO_MORE_EAS
+        0xc0000052 | 0xc000004f | 0x80000012 => EaState::Empty,
+        0 if size == 0 => EaState::Empty,
+        0 if size <= small.len() => EaState::Present(*blake3::hash(&small[..size]).as_bytes()),
+        // STATUS_BUFFER_OVERFLOW 或 STATUS_BUFFER_TOO_SMALL，重新从第一条查询。
+        0x80000005 | 0xc0000023 => {
+            let mut all = vec![0u8; 65536];
+            match query(&mut all) {
+                (0, n) if n > 0 && n <= all.len() => EaState::Present(*blake3::hash(&all[..n]).as_bytes()),
+                _ => EaState::Unknown,
+            }
+        }
+        _ => EaState::Unknown,
     }
 }
 

@@ -287,6 +287,7 @@ fn parse(text: &str, size: u64) -> Option<Media> {
     let (mut audio, mut subtitles) = (Vec::new(), Vec::new());
     let mut video_tracks = 0;
     let mut attachments = false;
+    let mut chapters = false;
     let mut inside = false;
     for line in text.lines().map(str::trim) {
         if let Some(rest) = line.strip_prefix("Duration: ") {
@@ -295,6 +296,8 @@ fn parse(text: &str, size: u64) -> Option<Media> {
                 total = total * 60.0 + part.trim().parse::<f64>().ok()?;
             }
             seconds.get_or_insert(total);
+        } else if line.starts_with("Chapter #") {
+            chapters = true;
         } else if line.starts_with("Stream #") {
             let language = |id: &str| {
                 id.rsplit_once('(').and_then(|(_, tag)| tag.strip_suffix(')')).unwrap_or("und").to_ascii_lowercase()
@@ -328,6 +331,7 @@ fn parse(text: &str, size: u64) -> Option<Media> {
     media.subtitles = subtitles;
     media.video_tracks = video_tracks;
     media.attachments = attachments;
+    media.chapters = chapters;
     media.seconds = seconds as f32;
     media.kbps = (size as f64 * 8.0 / seconds / 1000.0) as f32;
     Some(media)
@@ -359,23 +363,40 @@ fn parse_stream(text: &str) -> Option<Media> {
 
 /// 只给已通过抽样的候选补验。短片逐帧缩略，超出上限留给用户核对。
 const FRAME_BYTES: usize = 24 * 16 * 3;
-pub(crate) fn overview(path: &str, ctl: &Control) -> Result<Vec<u8>, VideoFail> {
+#[derive(Default)]
+pub(crate) struct Overview {
+    pixels: Vec<u8>,
+    // 缩略前顺序记录每帧的微秒时间戳、持续时间和解码画面校验值。
+    frames: Vec<(i64, Option<i64>, u32)>,
+}
+
+pub(crate) fn overview(path: &str, ctl: &Control) -> Result<Overview, VideoFail> {
     // 先统一颜色采样再缩放，避免 YUV420 与 YUV444 在缩略图上产生伪色差。
-    let decoded = run(path, &["-v", "error", "-xerror"],
-        &["-map", "0:V:0", "-frames:v", "1801", "-vf", "format=gbrp,scale=24:16:flags=area,format=rgb24",
+    let decoded = run(path, &["-v", "info", "-nostats", "-xerror"],
+        &["-map", "0:V:0", "-frames:v", "1801", "-vf", "showinfo,format=gbrp,scale=24:16:flags=area,format=rgb24",
             "-fps_mode", "passthrough", "-threads", "1", "-f", "rawvideo", "-"], ctl)?;
-    if !decoded.success || !decoded.err.is_empty() || decoded.out.is_empty()
+    if !decoded.success || decoded.out.is_empty()
         || decoded.out.len() % FRAME_BYTES != 0 || decoded.out.len() > FRAME_BYTES * 1800 {
         return Err(VideoFail::Unreadable);
     }
-    Ok(decoded.out)
+    let mut frames = Vec::new();
+    for line in String::from_utf8_lossy(&decoded.err).lines() {
+        if !line.starts_with("[Parsed_showinfo_") || !line.contains(" pts_time:") { continue; }
+        let tag = |name: &str| line.split_once(name)?.1.split_whitespace().next();
+        let time = |name| tag(name)?.parse::<f64>().ok().filter(|t| t.is_finite()).map(|t| (t * 1e6).round() as i64);
+        let stamp = time(" pts_time:").ok_or(VideoFail::Unreadable)?;
+        let checksum = tag(" checksum:").and_then(|v| u32::from_str_radix(v, 16).ok()).ok_or(VideoFail::Unreadable)?;
+        frames.push((stamp, time(" duration_time:"), checksum));
+    }
+    if frames.len() != decoded.out.len() / FRAME_BYTES { return Err(VideoFail::Unreadable); }
+    Ok(Overview { pixels: decoded.out, frames })
 }
 
 /// 与八个初筛采样点共用同一时间区间位图。除了均差也关注局部明显变化。
-pub(crate) fn different_intervals(a: &[u8], b: &[u8]) -> u8 {
-    if a.is_empty() || a.len() != b.len() { return u8::MAX; }
+pub(crate) fn different_intervals(a: &Overview, b: &Overview, same_size: bool) -> u8 {
+    if a.frames.is_empty() || a.frames.len() != b.frames.len() { return u8::MAX; }
     let mut mask = 0;
-    for (i, (x, y)) in a.chunks_exact(FRAME_BYTES).zip(b.chunks_exact(FRAME_BYTES)).enumerate() {
+    for (i, (x, y)) in a.pixels.chunks_exact(FRAME_BYTES).zip(b.pixels.chunks_exact(FRAME_BYTES)).enumerate() {
         let mut error = 0;
         let mut changed = 0;
         for (x, y) in x.iter().zip(y) {
@@ -383,8 +404,12 @@ pub(crate) fn different_intervals(a: &[u8], b: &[u8]) -> u8 {
             error += d;
             changed += usize::from(d > 45);
         }
-        if error > FRAME_BYTES * 10 || changed >= 6 {
-            mask |= 1 << (i * crate::look::MOMENTS / (a.len() / FRAME_BYTES));
+        let (t, duration, sum) = a.frames[i];
+        let (other_t, other_duration, other_sum) = b.frames[i];
+        if error > FRAME_BYTES * 10 || changed >= 6 || t.abs_diff(other_t) > 1000
+            || duration.zip(other_duration).is_some_and(|(left,right)| left.abs_diff(right)>1000)
+            || (same_size && sum != other_sum) {
+            mask |= 1 << (i * crate::look::MOMENTS / a.frames.len());
         }
     }
     mask

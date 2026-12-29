@@ -77,6 +77,53 @@ fn local_changes_to_same_size_images_are_not_preselected() {
 }
 
 #[test]
+fn resized_local_marks_and_nonvisual_jpeg_data_are_not_preselected() {
+    // 纯渐变可能没有足够的纹理进入候选。另用有纹理的底图，确保真正走到局部核对。
+    for textured in [false, true] {
+        let lab = Lab::new("resized-note");
+        let base = if textured {
+            let mut img=image::RgbImage::from_raw(660,480,scene(8,660,480,0.0)).unwrap();
+            for y in 125..180 {
+                for x in 125..180 { img.put_pixel(x,y,image::Rgb([25,90,160])); }
+            }
+            img
+        } else {
+            image::RgbImage::from_fn(660, 480, |x, y| image::Rgb([(x/3) as u8, (y/2) as u8, (x/6+y/5) as u8]))
+        };
+        base.save(lab.path("base.png")).unwrap();
+        let mut marked = image::imageops::resize(&base, 440, 320, image::imageops::FilterType::Triangle);
+        for x in 100..105 {
+            for y in 100..105 { marked.put_pixel(x, y, image::Rgb([255, 0, 0])); }
+        }
+        marked.save(lab.path("signed.png")).unwrap();
+        let v = view(&lab.scan(&["."]));
+        assert!(ticked(&v.images).is_empty());
+        if textured {
+            assert_eq!(v.images.len(), 1);
+            assert!(v.images[0].items[1].media_warning.as_deref().unwrap().contains("标记"));
+        }
+    }
+
+    let lab = Lab::new("photo-metadata");
+    let original = jpg(8, 640, 480);
+    for (name, marker, data) in [
+        ("a.jpg", 0xfe, "APPROVED"),
+        ("b.jpg", 0xfe, "REJECTED - revised"),
+        ("motion.jpg", 0xe1, "http://ns.adobe.com/xap/1.0/\0GCamera:MicroVideoOffset=\"120\""),
+    ] {
+        let mut bytes = vec![0xff, 0xd8, 0xff, marker];
+        bytes.extend_from_slice(&((data.len()+2) as u16).to_be_bytes());
+        bytes.extend_from_slice(data.as_bytes());
+        bytes.extend_from_slice(&original[2..]);
+        lab.write(name, &bytes);
+    }
+    let v = view(&lab.scan(&["."]));
+    assert_eq!(v.images[0].items.len(), 3);
+    assert!(ticked(&v.images).is_empty());
+    assert!(v.images[0].items.iter().any(|i| i.media_warning.as_deref().is_some_and(|n| n.contains("动态照片"))));
+}
+
+#[test]
 fn all_single_frame_pixel_copies_survive_candidate_limits() {
     let lab = Lab::new("pixel-pool");
     let png = encode_picture(&GUID_ContainerFormatPng, 128, 128, &scene(8, 128, 128, 0.0)).unwrap();
@@ -360,7 +407,7 @@ fn recompressed_videos_are_found_and_deleted_safely() {
 
 #[test]
 fn unmatched_tails_scene_changes_and_extra_video_streams_require_review() {
-    for case in ["tail", "middle", "tracks", "between", "alpha", "attachment"] {
+    for case in ["tail", "middle", "tracks", "between", "alpha", "attachment", "small-sign", "timing", "black"] {
         let lab = Lab::new(case);
         for n in 0..2 {
             let seconds = match (case, n) { ("tail", 0) => "1", ("tail", 1) => "2.5", _ => "8" };
@@ -371,6 +418,11 @@ fn unmatched_tails_scene_changes_and_extra_video_streams_require_review() {
                 ("tail", 1) => { ff.args(["-vf", "drawbox=color=red:t=fill:enable='gte(t,1)'"]); }
                 ("middle", 1) => { ff.args(["-vf", "negate=enable='between(t,3,4.99)'"]); }
                 ("between", 1) => { ff.args(["-vf", "negate=enable='between(t,3.6,4.4)'"]); }
+                ("small-sign", 1) => { ff.args(["-vf","drawbox=x=80:y=40:w=1:h=5:color=white:t=fill"]); }
+                ("timing", 1) => { ff.args(["-vf","settb=1/1000,setpts='if(eq(N,25),PTS+50,PTS)'",
+                    "-fps_mode","passthrough","-enc_time_base","1/1000"]); }
+                ("black", _) => { ff.args(["-vf", r"drawbox=color=black:t=fill:enable=eq(mod(n\,8)\,4)",
+                    "-metadata", &format!("title=Demo{n}")]); }
                 ("alpha", _) => { ff.args(["-vf", if n == 0 { "format=yuva420p" } else { "format=yuva420p,lut=a=80" }]); }
                 ("attachment", _) => {
                     let note = lab.write(&format!("{n}.txt"), if n == 0 { b"APPROVAL" } else { b"REJECTION" });
@@ -392,9 +444,11 @@ fn unmatched_tails_scene_changes_and_extra_video_streams_require_review() {
                 let v = build(&snap, &Prefs { level, ..Default::default() });
                 assert!(snap.skips.is_empty());
                 assert_eq!(v.videos.len(), 1, "{case}");
+                if case == "black" { continue; }
                 let warning = v.videos[0].items[1].media_warning.as_deref().unwrap();
                 assert!(warning.contains(match case {
-                    "tail" => "尾段", "middle" | "between" => "画面差异", "alpha" => "透明通道",
+                    "tail" => "尾段", "middle" | "between" | "small-sign" => "画面差异", "alpha" => "透明通道",
+                    "timing" => "显示时刻",
                     "attachment" => "附件", _ => "多条视频轨"
                 }), "{case}: {warning}");
                 assert!(ticked(&v.videos).is_empty(), "{case}");

@@ -55,7 +55,10 @@ export function fullPath(dir: string, name: string): string {
   return dir.endsWith("\\") ? dir + name : `${dir}\\${name}`;
 }
 
-const tidy = (path: string) => path.replace(/\\+$/, "").toLowerCase();
+// 仅对 ASCII 做忽略大小写的界面匹配。Unicode 小写转换会将 K 和 K 等不同目录折叠。
+// 实际起点的身份与包含关系由后端检查。
+export const pathCase = (path: string) => path.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+const tidy = (path: string) => pathCase(path.replace(/\\+$/, ""));
 
 export const samePath = (a: string, b: string) => tidy(a) === tidy(b);
 

@@ -210,6 +210,65 @@ fn signs_and_unmarked_chinese_utf16_survive_document_loading() {
 }
 
 #[test]
+fn short_quote_rows_are_candidates_even_with_extra_rows() {
+    for material in ["电缆", "熔断器", "Fuse\tpcs"] {
+        let lab = Lab::new("short-row");
+        let quote = |count: usize, base: usize| (1..=count)
+            .map(|n| format!("{n}\t{material}\t{}\n", base+n)).collect::<String>();
+        lab.write("A.txt", quote(30, 100).as_bytes());
+        for rows in [30, 31] {
+            lab.write("B.txt", quote(rows, 200).as_bytes());
+            let snap = lab.scan(&["."]);
+            let v = view(&snap);
+            assert_eq!(v.docs.len(), 1, "{material} {rows}");
+            assert!(v.docs[0].items.iter().all(|i| !i.tick));
+            let price = facts(&v.docs, "A.txt");
+            let diff = difference::compare(quote(30, 100), quote(rows, 200));
+            assert_eq!(diff.a.only, 30);
+            assert_eq!(diff.b.only, 30 + (rows-30) * if material == "熔断器" {5} else {4});
+            if rows == 31 { assert_eq!(price.only, 30); }
+        }
+    }
+}
+
+#[test]
+fn duplicate_clauses_and_changes_at_end_of_long_paragraph_are_visible() {
+    let sentence = "主变低压侧断路器一台。";
+    for n in 2..=7 {
+        let a = format!("合同清单。{}{WORDS}", sentence.repeat(n));
+        let b = format!("合同清单。{}{WORDS}", sentence.repeat(n-1));
+        let d = difference::compare(a,b);
+        assert_eq!((d.a.only, d.b.only, d.places.len(), d.moved), (10,0,1,0));
+        assert!(d.places[0].a.pieces.iter().any(|p| p.only && p.text.contains("断路器")));
+    }
+    let paragraph = "本工程设备采购范围由甲乙双方最终确认".repeat(120);
+    let d = difference::compare(format!("{paragraph}总计18000元"), format!("{paragraph}总计38000元"));
+    let changed = |side: &difference::Side| side.pieces.iter().filter(|p| p.only).map(|p|p.text.as_str()).collect::<String>();
+    assert_eq!(changed(&d.places[0].a),"18000");
+    assert_eq!(changed(&d.places[0].b),"38000");
+}
+
+#[test]
+fn combined_signs_units_and_checkbox_symbols_cannot_silently_disappear() {
+    for (a,b) in [("≤-10℃","≥-10℃"), ("R≤R0","R≥R0"), ("-￥3,000","+￥3,000"),
+                  ("100×20","100÷20"),("20℃","20℉"),("10MVar","10mVar"),("☑合格 □不合格","□合格 ☑不合格")] {
+        let d=difference::compare(format!("{WORDS}{a}。"),format!("{WORDS}{b}。"));
+        assert!(d.a.only>0 && d.b.only>0 && !d.places.is_empty(), "{a} {b}");
+    }
+    let sym = |code:&str| {
+        let mut zip=zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("word/document.xml",zip::write::SimpleFileOptions::default()).unwrap();
+        write!(zip,r#"<w:p><w:r><w:t>{WORDS}验收</w:t><w:sym w:font="Wingdings" w:char="{code}"/><w:t>合格</w:t></w:r></w:p>"#).unwrap();
+        zip.finish().unwrap().into_inner()
+    };
+    let lab=Lab::new("symbol");
+    let a=lab.write("A.docx",&sym("F0FE"));
+    let b=lab.write("B.docx",&sym("F0A8"));
+    let text=|p:&str|texts::open(p,&Control::default()).unwrap().0;
+    assert!(text(&a).contains("☑合格") && text(&b).contains("□合格"));
+}
+
+#[test]
 fn contract_symbols_and_units_reach_the_difference_view() {
     let lab = Lab::new("units");
     let make = |v:&str| format!("{WORDS}接地保护装置的技术指标为{v}。");
@@ -414,7 +473,13 @@ fn text_word_and_pdf_are_compared_with_each_other() {
 
     // 只剩格式不同的几份时，理由是“最新”
     let d = difference::compare(texts::open(&lab.path("旧稿.pdf"), &Control::default()).unwrap().0, texts::open(&lab.path("稿子.docx"), &Control::default()).unwrap().0);
-    assert_eq!((d.a.only, d.b.chapters.len(), d.places.len()), (0, 2, 1), "{:?}", d.places);
+    // 追加的两章超过单页上限，续页也必须显示，不能在 1,500 字处把后文截掉。
+    assert_eq!((d.a.only, d.b.chapters.len(), d.places.len(), d.more_places), (0, 2, 2, 0));
+    assert!(d.places.iter().all(|p| p.a.pieces.is_empty() && p.b.more == 0 && p.b.pieces.iter().any(|t| t.only)));
+    let shown: String = d.places.iter().flat_map(|p| &p.b.pieces)
+        .map(|piece| piece.text.as_str()).collect::<String>().replace("……", "");
+    assert!(shown.contains("第11章") && shown.contains("第12章"));
+    assert!(shown.trim_end().ends_with(long.last().unwrap().trim_end()));
     export::write(&PathBuf::from(lab.path("清单.xlsx")), &snap, &v, &Ticks { finished: snap.finished, ..Default::default() }).unwrap();
 }
 

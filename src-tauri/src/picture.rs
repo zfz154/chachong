@@ -87,6 +87,7 @@ struct PngInfo {
     cover: bool,
     profile: Option<crate::model::Hash>,
     gamma: Option<u32>,
+    annotation: Option<crate::model::Hash>,
 }
 
 /// IDAT 在第一个 fcTL 之前时是独立的封面，不包含在 acTL 的帧数中。
@@ -94,6 +95,7 @@ fn png_info(bytes: &[u8]) -> PngInfo {
     let mut info = PngInfo::default();
     let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else { return info };
     let mut profile = blake3::Hasher::new();
+    let mut annotation = blake3::Hasher::new();
     let mut managed = false;
     let mut standard_srgb = false;
     let mut custom = false;
@@ -125,6 +127,7 @@ fn png_info(bytes: &[u8]) -> PngInfo {
                 }
                 managed |= matches!(&rest[4..8], b"iCCP" | b"sRGB");
             }
+            b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" => { annotation.update(&rest[..len + 8]); }
             b"IEND" => break,
             _ => {}
         }
@@ -133,8 +136,78 @@ fn png_info(bytes: &[u8]) -> PngInfo {
     // WIC 转出的普通 sRGB 图常同时标有标准 gamma，与默认 sRGB 显示一致。
     let default_profile = standard_srgb && !custom && matches!(info.gamma, None | Some(45455));
     if profile.count() > 0 && !default_profile { info.profile = Some(*profile.finalize().as_bytes()); }
+    if annotation.count() > 0 { info.annotation = Some(*annotation.finalize().as_bytes()); }
     if managed { info.gamma = None; }
     info
+}
+
+/// 只解析 JPEG 第一个扫描段之前的标记，避免把压缩像素当元数据。
+fn jpeg_info(bytes: &[u8], result: &mut ScanImage) {
+    let Some(mut rest) = bytes.strip_prefix(b"\xff\xd8") else { return };
+    let mut profile = blake3::Hasher::new();
+    let mut annotation = blake3::Hasher::new();
+    while rest.first() == Some(&0xff) {
+        rest = &rest[1..];
+        if rest.first() == Some(&0xff) { continue; }
+        if rest.len() < 3 || matches!(rest[0], 0xda | 0xd9) { break; }
+        let len = u16::from_be_bytes([rest[1], rest[2]]) as usize;
+        if len < 2 || len >= rest.len() { break; }
+        let data = &rest[3..len+1];
+        match rest[0] {
+            0xe2 if data.starts_with(b"ICC_PROFILE\0") => { profile.update(data); }
+            0xe1 | 0xed | 0xfe => {
+                annotation.update(&rest[..=len]);
+                result.motion |= [b"MicroVideo".as_slice(), b"MotionPhoto", b"video/mp4"]
+                    .iter().any(|key| data.windows(key.len()).any(|w| w == *key));
+            }
+            _ => {}
+        }
+        rest = &rest[len+1..];
+    }
+    if profile.count() > 0 { result.color_profile = Some(*profile.finalize().as_bytes()); }
+    if annotation.count() > 0 { result.annotation = Some(*annotation.finalize().as_bytes()); }
+}
+
+/// TIFF 首个 IFD 的 ICC 标签。即使 WIC 不能转换，也要保留颜色差异提示。
+fn tiff_profile(bytes: &[u8]) -> Option<crate::model::Hash> {
+    let little = match bytes.get(..4)? { b"II*\0" => true, b"MM\0*" => false, _ => return None };
+    let word = |p: &[u8]| if little { u16::from_le_bytes([p[0],p[1]]) } else { u16::from_be_bytes([p[0],p[1]]) };
+    let size = |p: &[u8]| if little { u32::from_le_bytes([p[0],p[1],p[2],p[3]]) } else { u32::from_be_bytes([p[0],p[1],p[2],p[3]]) };
+    let ifd = bytes.get(size(bytes.get(4..8)?) as usize..)?;
+    let count = word(ifd.get(..2)?) as usize;
+    for entry in ifd[2..].chunks_exact(12).take(count) {
+        if word(entry) != 34675 { continue; }
+        let len = size(&entry[4..]) as usize;
+        let profile = bytes.get(size(&entry[8..]) as usize..)?.get(..len)?;
+        return Some(*blake3::hash(profile).as_bytes());
+    }
+    None
+}
+
+/// 跳过调色板和图像子块，仅在 GIF 应用扩展中读循环次数。
+fn gif_loops(bytes: &[u8]) -> Option<u32> {
+    if !bytes.starts_with(b"GIF8") { return None; }
+    let palette = |flag: u8| if flag & 0x80 == 0 { 0 } else { 6usize << (flag & 7) };
+    let mut tail = bytes.get(13 + palette(*bytes.get(10)?)..)?;
+    while let Some(&marker) = tail.first() {
+        match marker {
+            0x21 => {
+                if tail.get(1) == Some(&0xff) && matches!(tail.get(2..14)?, b"\x0bNETSCAPE2.0" | b"\x0bANIMEXTS1.0")
+                    && tail.get(14..16)? == [3,1] {
+                    return Some(u16::from_le_bytes(tail.get(16..18)?.try_into().ok()?) as u32);
+                }
+                tail = tail.get(2..)?;
+            }
+            0x2c => tail = tail.get(11 + palette(*tail.get(9)?)..)?,
+            _ => break,
+        }
+        loop {
+            let n = *tail.first()? as usize;
+            tail = tail.get(n+1..)?;
+            if n == 0 { break; }
+        }
+    }
+    None
 }
 
 fn animation(reader: impl std::io::BufRead + std::io::Seek + 'static) -> Option<image::Frames<'static>> {
@@ -164,6 +237,8 @@ pub(crate) struct ScanImage {
     pub cover: bool,
     pub color_profile: Option<crate::model::Hash>,
     pub flat_graphic: bool,
+    pub annotation: Option<crate::model::Hash>,
+    pub motion: bool,
 }
 
 /// 只有完整像素一致才允许共用候选。单独比较透明度，防止白底缩略图掩盖差异。
@@ -180,7 +255,8 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
             animation_picture(first, Size::Square(side))
         };
         return Some(ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha: None,
-            frame_ms: png.frame_ms, loops: png.loops, cover: png.cover, color_profile: png.profile, flat_graphic: false });
+            frame_ms: png.frame_ms, loops: png.loops, cover: png.cover, color_profile: png.profile, flat_graphic: false,
+            annotation: png.annotation, motion: false });
     }
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -191,7 +267,9 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
             (0..frames).map(|i| gif_delay(&decoder, i)).collect()
         } else { Vec::new() };
         let mut result = ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha: None,
-            frame_ms, loops: None, cover: false, color_profile: png.profile, flat_graphic: false };
+            frame_ms, loops: gif_loops(bytes), cover: false, color_profile: png.profile.or_else(|| tiff_profile(bytes)),
+            flat_graphic: false, annotation: png.annotation, motion: false };
+        jpeg_info(bytes, &mut result);
         if frames == 1 {
             let frame = decoder.GetFrame(0).ok()?;
             let (mut w, mut h) = (0, 0);
@@ -202,7 +280,7 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
             let mut alpha = blake3::Hasher::new();
             let mut transparent = false;
             let mut tones = [0u32; 256];
-            if let Some(profile) = png.profile { pixels.update(&profile); }
+            if let Some(profile) = result.color_profile { pixels.update(&profile); }
             pixels.update(&w.to_le_bytes()).update(&h.to_le_bytes()).update(&orientation(&frame).to_le_bytes());
             // 分条读原尺寸，避免同时展开整张大图。
             let stride = w.checked_mul(8)?;
@@ -445,7 +523,8 @@ fn render_page(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder, size: 
             transform.Initialize(&frame, &input, &output, &GUID_WICPixelFormat32bppRGBA)?;
             transform.cast_source()
         };
-        let frame = if container == GUID_ContainerFormatPng && matches!(size, Size::Edge(_)) {
+        let frame = if (container == GUID_ContainerFormatPng || jpeg || container == GUID_ContainerFormatTiff)
+            && matches!(size, Size::Edge(_)) {
             managed().or_else(|_| frame.cast_source())?
         } else { frame.cast_source()? };
         // JPEG 先缩：解码器能直接按小尺寸解，快很多。别的格式先转成真彩色，带调色板或透明的图才缩得平滑

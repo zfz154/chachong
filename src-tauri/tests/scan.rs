@@ -13,6 +13,67 @@ use chachong_lib::winfs::{verbatim, Reason};
 use common::*;
 
 #[test]
+fn distinct_unicode_roots_are_not_dropped_or_given_the_same_priority() {
+    let lab = Lab::new("unicode-roots");
+    for (one,two) in [("K", "K"), ("Å", "Å"), ("İ", "i\u{307}")] {
+        lab.write(&format!("{one}/original.bin"), b"one");
+        lab.write(&format!("{two}/backup.bin"), b"one");
+        let a = chachong_lib::winfs::folder_identity(&lab.path(one));
+        let b = chachong_lib::winfs::folder_identity(&lab.path(two));
+        if a == b { continue; } // 卷本身不区分时仍应视为同一目录
+        let s = lab.scan(&[one,two]);
+        assert_eq!(s.roots.len(), 2);
+        let v = build(&s, &Prefs { priority: vec![lab.path(two)], ..Default::default() });
+        assert_eq!(v.groups[0].items.iter().find(|i| i.tick).unwrap().name, "original.bin");
+        let r = lab.compare(one,two);
+        assert_eq!(view(&r).groups.len(),1);
+    }
+}
+
+#[test]
+fn temporary_aliases_and_portable_data_are_not_preselected() {
+    let lab = Lab::new("temporary-alias");
+    for (n, suffix) in ["tmp","bak","zip","dat","crdownload"].into_iter().enumerate() {
+        lab.write(&format!("copies/{n}.xlsx"), &[n as u8]);
+        lab.write(&format!("copies/{n}.{suffix}"), &[n as u8]);
+        lab.age(&format!("copies/{n}.{suffix}"),10);
+    }
+    let v = view(&lab.scan(&["copies"]));
+    assert_eq!(v.groups.len(), 5);
+    assert!(v.groups.iter().flat_map(|g| &g.items).all(|i| !i.tick));
+    lab.write("app/editor.exe", b"placeholder");
+    lab.write("app/settings.ini", b"configuration");
+    lab.write("app/db/recent.db", b"records");
+    lab.write("backup/settings.ini", b"configuration");
+    lab.write("backup/recent.db", b"records");
+    for root in ["app","app/db"] {
+        let v = view(&lab.compare("backup",root));
+        assert!(!v.groups.is_empty());
+        assert!(v.groups.iter().flat_map(|g| &g.items).all(|i| !i.tick));
+    }
+    // 有配置文件只影响自动勾选，仍允许查看独立安装包的版本。
+    lab.write("app/PowerSetup-1.0.exe", b"inert v1");
+    lab.write("app/PowerSetup-1.1.exe", b"inert v2");
+    let s = lab.scan(&["app"]);
+    assert_eq!(view(&s).setups.len(), 1);
+}
+
+#[test]
+fn writable_handles_prevent_reusing_the_old_cache() {
+    let lab = Lab::new("writer");
+    let cache = memory();
+    lab.write("a.dat", b"data");
+    let b = lab.write("b.dat", b"data");
+    let scan_now = || lab.try_scan(Mode::Find, &["."], &cache).unwrap();
+    assert_eq!(scan_now().stats.reused, 0);
+    assert_eq!(scan_now().stats.reused, 2);
+    let _writer = fs::OpenOptions::new().write(true).share_mode(7).open(b).unwrap();
+    let current = scan_now();
+    assert_eq!((current.stats.reused, current.stats.read_bytes), (1,4));
+    assert_eq!(view(&current).groups.len(), 1);
+}
+
+#[test]
 fn selected_root_preserves_trailing_dot_and_space() {
     let lab = Lab::new("literal-roots");
     lab.write("A/original.dat", b"data");

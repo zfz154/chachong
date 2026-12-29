@@ -124,10 +124,12 @@ fn msi_info(path: &str) -> Option<Written> {
 
 /// 有这些字样的是不同的种类，不能互相替代。越长的越先找
 const VARIANTS: &[(&str, &str)] = &[
+    ("linux64", "linux64"), ("linux32", "linux32"),
     ("windows11", "win11"), ("windows10", "win10"), ("windows8.1", "win8"), ("windows8", "win8"), ("windows7", "win7"),
     ("windows 11", "win11"), ("windows 10", "win10"), ("windows 8.1", "win8"), ("windows 8", "win8"), ("windows 7", "win7"), ("windows xp", "xp"),
     ("win8.1", "win8"), ("win11", "win11"), ("win10", "win10"), ("win8", "win8"), ("win7", "win7"), ("winxp", "xp"),
-    ("arm64-v8a", "arm64"), ("aarch64", "arm64"), ("arm64", "arm64"), ("armeabi-v7a", "arm"), ("armv7", "arm"),
+    ("arm64-v8a", "arm64"), ("aarch64", "arm64"), ("arm64ec", "arm64ec"), ("arm64", "arm64"),
+    ("armeabi-v7a", "arm"), ("armv7a", "arm"), ("armv8a", "arm64"), ("armv7", "arm"),
     ("x86_64", "64"), ("x86-64", "64"), ("amd64", "64"), ("win64", "64"), ("64-bit", "64"), ("64 bit", "64"), ("64bit", "64"), ("64位", "64"), ("64 位", "64"), ("x64", "64"),
     ("win32", "32"), ("32-bit", "32"), ("32 bit", "32"), ("32bit", "32"), ("32位", "32"), ("32 位", "32"), ("ia32", "32"), ("i386", "32"), ("i686", "32"), ("x86", "32"),
     ("universal", "universal"), ("portable", "portable"), ("便携版", "portable"), ("绿色版", "portable"), ("单文件版", "portable"),
@@ -144,7 +146,7 @@ const NOBODY: &[&str] = &[
 ];
 
 /// 后面跟着版本号的字样
-const VERSION_MARKS: &[&str] = &["v", "ver", "r", "rc", "beta", "sp"];
+const VERSION_MARKS: &[&str] = &["v", "ver", "r", "rc", "alpha", "beta", "preview", "sp"];
 
 pub fn numbers(text: &str) -> Vec<u64> {
     let mut out: Vec<u64> = text.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).map(|p| p.parse().unwrap_or(u64::MAX)).collect();
@@ -168,8 +170,10 @@ fn take_variants(text: &mut String) -> Vec<String> {
             let after = rest.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
             let arch = matches!(*kind, "32" | "64" | "arm" | "arm64")
                 && !(word.starts_with('x') && text[..at].ends_with("linu"));
-            let platform = kind.starts_with("win") || *kind == "xp";
-            let followed_by_setup = (arch || platform) && NOISE.iter().any(|s| rest.starts_with(s));
+            let platform = kind.starts_with("win") || kind.starts_with("linux") || *kind == "xp";
+            let followed_by_setup = (arch || platform) && (NOISE.iter().any(|s| rest.starts_with(s))
+                || rest.starts_with("pro") || rest.starts_with("ec")
+                || rest.strip_prefix('v').is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit())));
             if (before && !arch && !platform && word.starts_with(|c: char| c.is_ascii_alphabetic()) && !text[..at].ends_with("setup"))
                 || (after && !followed_by_setup && word.ends_with(|c: char| c.is_ascii_digit())) {
                 start = at + word.len();
@@ -192,6 +196,20 @@ fn dotted(text: &str) -> String {
         .max_by_key(|p| p.split('.').count())
         .unwrap_or("")
         .to_string()
+}
+
+/// 只认紧连点分版本的预发布后缀，不把产品名称中的 beta 等字样当版本。
+fn preview(text: &str, version: &str) -> Option<(u8, u64, String)> {
+    if version.is_empty() { return None; }
+    let (_, tail) = text.split_once(version)?;
+    let suffix = tail.trim_start_matches(['-', '_', ' ', '.']);
+    for (rank, label) in ["alpha", "beta", "preview", "rc"].iter().enumerate() {
+        let Some(rest) = suffix.strip_prefix(label) else { continue };
+        if rest.starts_with(|c: char| c.is_ascii_alphabetic()) { continue; }
+        let digits: String = rest.trim_start_matches(['.', '-', '_', ' ']).chars().take_while(char::is_ascii_digit).collect();
+        return Some((rank as u8, digits.parse().unwrap_or_default(), format!("-{label}{digits}")));
+    }
+    None
 }
 
 fn without_noise(text: &str) -> String {
@@ -269,6 +287,12 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
     let digits = numbers(&stem_text);
     let inside = Some(w.version.replace(", ", ".")).filter(|v| numbers(v).iter().any(|n| *n > 0)).unwrap_or_default();
     let shown = |v: &str| v.split([' ', '+']).next().unwrap_or("").chars().take(24).collect::<String>();
+    let mut version = if !title.is_empty() && !numbers(&inside).starts_with(&numbers(&title)) {
+        title.clone()
+    } else if !inside.is_empty() { shown(&inside) } else { from_name.clone() };
+    if let Some((_, _, suffix)) = preview(&product_text, &title).or_else(|| preview(&stem_text, &from_name)) {
+        if version == title || version == from_name { version.push_str(&suffix); }
+    }
     Setup {
         name: if titled.is_some() { w.product.clone() } else if product.is_some() { w.about.clone() } else { String::new() },
         product: product.map(|p| format!("{company}/{p}")),
@@ -277,7 +301,7 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
         installs,
         version_code: None,
         // 文件里写的常常更细：软件名里是 3.2，里面是 3.2.5
-        version: if !title.is_empty() && !numbers(&inside).starts_with(&numbers(&title)) { title.clone() } else if !inside.is_empty() { shown(&inside) } else { from_name.clone() },
+        version,
         titled: if title.is_empty() { vec![] } else { numbers(&title) },
         inside: numbers(&inside).into_iter().take(if inside.is_empty() { 0 } else { 8 }).collect(),
         dotted: if from_name.is_empty() { vec![] } else { numbers(&from_name) },
@@ -317,7 +341,11 @@ pub fn newer(a: &Setup, b: &Setup) -> Option<Ordering> {
         (x, None) if a.stem.is_some() && a.stem == b.stem && a.digits.len() == b.digits.len() && !a.digits.is_empty() && a.digits != b.digits => {
             x.map_or(true, |x| x == Ordering::Equal).then(|| a.digits.cmp(&b.digits))
         }
-        (x, y) => x.or(y),
+        (x, y) => x.or(y).map(|order| order.then_with(|| {
+            let stage = |s: &Setup| preview(&s.version, &dotted(&s.version))
+                .map_or((u8::MAX, 0), |(rank, number, _)| (rank, number));
+            stage(a).cmp(&stage(b))
+        })),
     }
 }
 
@@ -398,7 +426,7 @@ fn manifest_attributes(xml: &[u8], arch: &mut BTreeSet<String>) -> Option<HashMa
         match reader.read_event().ok()? {
             Event::Start(e) | Event::Empty(e) => {
                 let name = e.local_name();
-                if !matches!(name.as_ref(), "Identity" | "Package" | "manifest") { continue; }
+                if !matches!(name.as_ref(), "Identity" | "Package" | "Resource" | "manifest") { continue; }
                 let mut attrs = HashMap::new();
                 for attr in e.attributes() {
                     let attr = attr.ok()?;
@@ -410,6 +438,12 @@ fn manifest_attributes(xml: &[u8], arch: &mut BTreeSet<String>) -> Option<HashMa
                     identity = Some(attrs);
                 } else if attrs.get("Type").is_some_and(|t| t == "application") {
                     if let Some(cpu) = attrs.get("Architecture") { arch.insert(cpu.to_ascii_lowercase()); }
+                } else if attrs.get("Type").is_some_and(|t| t == "resource") || name.as_ref() == "Resource" {
+                    for key in ["ResourceId", "Language", "Scale", "DXFeatureLevel"] {
+                        if let Some(value) = attrs.get(key) {
+                            arch.insert(format!("{key}={}", value.to_lowercase()));
+                        }
+                    }
                 }
             }
             Event::Eof => return identity,
@@ -592,6 +626,27 @@ mod tests {
         for end in 0..xml.len() {
             assert!(android_attributes(&xml[..end]).is_none());
         }
+    }
+
+    #[test]
+    fn attached_architecture_and_prerelease_are_kept_distinct() {
+        for (a, b) in [("PowerSetup-x86v1.1.exe","PowerSetup-x64v1.2.exe"),
+                       ("Power-x86Pro-1.1.exe","Power-x64Pro-1.2.exe"),
+                       ("PowerLinux32-1.1.exe","PowerLinux64-1.2.exe")] {
+            assert!(!same(&by_name(a), &by_name(b)), "{a} {b}");
+        }
+        let stage=|s:&str| by_name(&format!("PowerSetup-1.2.3{s}.exe"));
+        for (a,b) in [("-rc1",""),("-beta4",""),("-beta4","-rc1"),("-rc1","-rc2")] {
+            assert!(same(&stage(a), &stage(b)));
+            assert_eq!(newer(&stage(a),&stage(b)), Some(Ordering::Less));
+        }
+        let bundle=|lang:&str| {
+            let mut ids = BTreeSet::new();
+            let xml=format!(r#"<Bundle><Identity Name="Acme"/><Package Type="resource" ResourceId="{lang}"><Resource Language="{lang}"/></Package></Bundle>"#);
+            manifest_attributes(xml.as_bytes(), &mut ids).unwrap();
+            ids
+        };
+        assert_ne!(bundle("zh-CN"),bundle("en-US"));
     }
 
     #[test]

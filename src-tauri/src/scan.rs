@@ -103,8 +103,12 @@ pub fn check_roots(mode: Mode, roots: &[String]) -> Result<Vec<String>, String> 
         return Ok(list);
     }
     let mut kept: Vec<String> = Vec::new();
+    let identities: Vec<_> = list.iter().map(|r| winfs::folder_identity(r)).collect();
     for (i, root) in list.iter().enumerate() {
-        let covered = actual.iter().enumerate().any(|(j, other)| is_inside(&actual[i], other) || (j < i && same_path(&actual[i], other)));
+        let covered = actual.iter().enumerate().any(|(j, other)| {
+            is_inside(&actual[i], other) || (j < i && same_path(&actual[i], other)
+                && identities[i].zip(identities[j]).is_none_or(|(a, b)| a == b))
+        });
         if !covered {
             kept.push(root.clone());
         }
@@ -131,6 +135,7 @@ struct Listing {
     folders: Vec<String>,
     skips: Vec<Skip>,
     program: bool,
+    portable: bool,
     project: bool,
     links: u64,
     excluded: u64,
@@ -138,6 +143,7 @@ struct Listing {
 
 fn list_dir(path: &str, rules: &Exclusions) -> Listing {
     let mut out = Listing::default();
+    let mut portable = Portable::default();
     let fail = |out: &mut Listing, path: String, reason: Reason, dir: bool| {
         out.skips.push(Skip { path, reason, dir });
     };
@@ -180,6 +186,7 @@ fn list_dir(path: &str, rules: &Exclusions) -> Listing {
             }
         } else {
             out.program |= is_program_part(name);
+            out.portable |= portable.observe(name);
             if is_junk(name) || rules.skips_file(path, name) {
                 continue;
             }
@@ -253,11 +260,12 @@ fn walk(roots: &[String], actual: &[String], volumes: &[Volume], rules: &Exclusi
         for ((id, path), listing) in level.into_iter().zip(listings) {
             let listing = listing?;
             let dir = &mut tree.dirs[id as usize];
-            if dir.protect.is_none() && (listing.program || listing.project) {
+            if matches!(dir.protect, None | Some(Protect::Portable)) && (listing.program || listing.project || listing.portable) {
                 if shared.contains(&path) {
                     dir.loose_program = listing.program;
                 } else {
-                    dir.protect = Some(if listing.project { Protect::Project } else { Protect::Program });
+                    dir.protect = Some(if listing.project { Protect::Project }
+                        else if listing.program { Protect::Program } else { Protect::Portable });
                 }
             }
             let (root, protect) = (dir.root, dir.protect);
@@ -283,7 +291,8 @@ fn walk(roots: &[String], actual: &[String], volumes: &[Volume], rules: &Exclusi
                 next.push((child, join(&path, &name)));
                 tree.dirs.push(DirRec {
                     parent: id,
-                    protect: protect.or_else(|| protect_by_name(&name)),
+                    protect: if protect == Some(Protect::Portable) { protect_by_name(&name).or(protect) }
+                        else { protect.or_else(|| protect_by_name(&name)) },
                     name,
                     root,
                     loose_program: false,
@@ -722,7 +731,7 @@ fn find_similar(
             // 项目里的说明、许可文件到处都是一样的
             || kind == Kind::Document && dir.protect == Some(Protect::Project)
             // 装好的程序不是安装包
-            || kind == Kind::Setup && dir.protect.is_some();
+            || kind == Kind::Setup && !matches!(dir.protect, None | Some(Protect::Portable));
         if f.size == 0 || look::kind_of(&f.name) != Some(kind) || private {
             continue;
         }
@@ -752,7 +761,7 @@ fn find_similar(
                         "txt" | "md" => 3,
                         _ => 1,
                     },
-                    Kind::Video => if ext == "ts" { 1 } else { 2 },
+                    Kind::Video => if matches!(ext.as_str(), "ts" | "mts" | "m2ts") { 1 } else { 2 },
                     Kind::Setup => {
                         if setups::unwanted(name) { return 0; }
                         if !matches!(ext.as_str(), "exe" | "msi")
@@ -927,12 +936,15 @@ fn assemble(request: &Request, roots: Vec<String>, actual_roots: Vec<String>, mu
         let phys = identity.map_or(id, |identity| *first_name.entry((content_of[i], identity)).or_insert(id));
         ctl.checkpoint()?;
         let dir = new_dir[file.dir as usize];
-        let streams = winfs::named_streams(&join(&dir_path(&dirs, dir), &file.name));
-        if request.mode == Mode::Compare && streams.as_ref().is_none_or(|s| !s.is_empty()) {
+        let full = join(&dir_path(&dirs, dir), &file.name);
+        let streams = winfs::named_streams(&full);
+        let ea = winfs::open_for_scan(&full).map(|f| winfs::extended_attributes(&f)).unwrap_or(EaState::Unknown);
+        if request.mode == Mode::Compare && (ea != EaState::Empty || streams.as_ref().is_none_or(|s| !s.is_empty())) {
             tree.stats.sides[dirs[dir as usize].root as usize].streams += 1;
         }
         files.push(FileRec {
             identity,
+            ea,
             streams,
             dir,
             name: file.name,

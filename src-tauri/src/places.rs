@@ -11,15 +11,15 @@ use windows::Win32::UI::Shell::{
 use crate::model::Protect;
 use crate::winfs::{is_dir, is_drive_root, join, plain, verbatim};
 
-/// `path` 是否在 `folder` 里面（不含它自己），不区分大小写
+/// 根目录先按文件句柄解析。只折叠 ASCII 大小写，不把磁盘上独立的 K、K 等合并。
 pub fn is_inside(path: &str, folder: &str) -> bool {
-    let path = path.trim_end_matches('\\').to_lowercase();
-    let folder = folder.trim_end_matches('\\').to_lowercase();
-    path.len() > folder.len() && path.starts_with(&folder) && path.as_bytes()[folder.len()] == b'\\'
+    let path = path.trim_end_matches('\\').as_bytes();
+    let folder = folder.trim_end_matches('\\').as_bytes();
+    path.get(folder.len()) == Some(&b'\\') && path[..folder.len()].eq_ignore_ascii_case(folder)
 }
 
 pub fn same_path(a: &str, b: &str) -> bool {
-    a.trim_end_matches('\\').to_lowercase() == b.trim_end_matches('\\').to_lowercase()
+    a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'))
 }
 
 fn system_root() -> String {
@@ -124,6 +124,24 @@ pub fn is_program_part(name: &str) -> bool {
     ["dll", "pyd", "ocx", "sys", "drv", "so", "dylib", "node"].contains(&extension(name).as_str())
 }
 
+/// 单独一个安装包不足以保护整个文件夹。程序和配置文件一起出现时按便携软件处理。
+#[derive(Default)]
+pub struct Portable {
+    exe: bool,
+    data: bool,
+}
+
+impl Portable {
+    pub fn observe(&mut self, name: &str) -> bool {
+        let ext = extension(name);
+        self.exe |= matches!(ext.as_str(), "exe" | "com");
+        self.data |= name.eq_ignore_ascii_case(".env") || matches!(ext.as_str(),
+            "ini" | "conf" | "cfg" | "config" | "toml" | "json" | "yaml" | "yml" |
+            "sqlite" | "sqlite3" | "db" | "psm1" | "psd1");
+        self.exe && self.data
+    }
+}
+
 pub fn is_project_marker(name: &str) -> bool {
     const NAMES: [&str; 19] = [
         "package.json",
@@ -207,13 +225,14 @@ pub fn protect_from_above(root: &str, shared: &SharedPlaces) -> Option<Protect> 
 /// 文件本身不参与识别，复核它所在的目录及其上级。
 pub fn protect_parents(path: &str, shared: &SharedPlaces) -> Option<Protect> {
     let mut at = path.to_string();
+    let mut detected = None;
     while let Some(cut) = at.trim_end_matches('\\').rfind('\\') {
         at.truncate(cut);
         if at.ends_with(':') {
             at.push('\\');
         }
         if is_drive_root(&at) {
-            return None;
+            return detected;
         }
         if let Some(found) = at.rsplit('\\').next().and_then(protect_by_name) {
             return Some(found);
@@ -222,17 +241,19 @@ pub fn protect_parents(path: &str, shared: &SharedPlaces) -> Option<Protect> {
             continue;
         }
         let Ok(entries) = fs::read_dir(verbatim(&at)) else { continue };
+        let mut portable = Portable::default();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if is_program_part(&name) {
                 return Some(Protect::Program);
             }
+            if portable.observe(&name) { detected = Some(Protect::Portable); }
             if is_project_marker(&name) {
                 return Some(Protect::Project);
             }
         }
     }
-    None
+    detected
 }
 
 /// 自己存数据的文件夹不扫（里面的数据库一直在变）

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::control::{Cancelled, Control, Phase, Progress};
 use crate::model::*;
+use crate::places::{same_path, is_inside};
 use crate::scan::{hash_whole, ReadFail};
 use crate::view::Group;
 use crate::winfs::{self, handle_info, verbatim, volume_of, DriveKind, HandleInfo, Reason, Volume};
@@ -65,6 +66,8 @@ pub struct Plan {
     groups: Vec<Vec<u32>>,
     /// 相似项逐份绑定已直接比中的保留文件，执行时不能换成另一份。
     pub(crate) keepers: HashMap<u32, u32>,
+    /// 本次未触发“最后副本”警告，是因为方案中逐字节复核了这些同内容文件。
+    backups: HashMap<u32, u32>,
 }
 
 impl Plan {
@@ -76,16 +79,10 @@ impl Plan {
         self.files.is_empty()
     }
 
-    /// 只基于批准清单计算。相似的另一份不等于相同字节的备份。
+    /// 只承认生成方案时已核实的保留件。执行时必须仍能核实它。
     pub fn last_copies(&self, snap: &Snapshot) -> Vec<u32> {
         if self.keepers.is_empty() { return Vec::new(); }
-        let mut remains = vec![false; snap.contents.len()];
-        for (i, f) in snap.files.iter().enumerate() {
-            if !f.gone && !self.files.contains(&(i as u32)) {
-                remains[f.content as usize] = true;
-            }
-        }
-        self.files.iter().copied().filter(|&id| !remains[snap.files[id as usize].content as usize]).collect()
+        self.files.iter().copied().filter(|&id| !self.backups.contains_key(&snap.files[id as usize].content)).collect()
     }
 }
 
@@ -116,8 +113,37 @@ fn root_of(snap: &Snapshot, file: u32) -> usize {
 }
 
 fn streams_match(v: &FileRec, k: &FileRec) -> bool {
-    v.streams.as_ref().is_some_and(|names| names.is_empty()
+    v.ea != EaState::Unknown && (v.ea == EaState::Empty || v.ea == k.ea)
+        && v.streams.as_ref().is_some_and(|names| names.is_empty()
         || k.streams.as_ref().is_some_and(|other| names.iter().all(|n| other.contains(n))))
+}
+
+fn exclusions(snap: &Snapshot) -> Vec<String> {
+    snap.exclude.iter().cloned().chain(snap.exclude.iter().filter_map(|p| winfs::resolved(p).ok())).collect()
+}
+
+fn actual_path(snap: &Snapshot, key: u32, path: &str) -> String {
+    let root = root_of(snap, key);
+    winfs::join(&snap.actual_roots[root], path[snap.roots[root].len()..].trim_start_matches('\\'))
+}
+
+fn excluded(snap: &Snapshot, key: u32, excluded: &[String]) -> bool {
+    if excluded.is_empty() { return false; }
+    let path = snap.file_path(key);
+    let actual = actual_path(snap, key, &path);
+    excluded.iter().any(|root| is_inside(&actual, root) || is_inside(&path, root))
+}
+
+fn verify_backup(snap: &Snapshot, key: u32) -> bool {
+    let path = snap.file_path(key);
+    let f = &snap.files[key as usize];
+    let content = &snap.contents[f.content as usize];
+    if content.sampled || winfs::is_link(&path).unwrap_or(true) { return false; }
+    let Ok(mut file) = winfs::open_guard(&path) else { return false };
+    let Ok(info) = handle_info(&file) else { return false };
+    info.size == content.size && info.identity == f.identity
+        && winfs::final_path(&file).is_ok_and(|p| same_path(&p, &actual_path(snap, key, &path)))
+        && hash_whole(&mut file, info.size, &Control::default(), &|_| ()).is_ok_and(|h| h == content.hash)
 }
 
 /// `keeper` 能不能证明删掉 `victim` 之后内容还在
@@ -126,6 +152,9 @@ fn can_vouch(snap: &Snapshot, volumes: &[Volume], victim: u32, keeper: u32) -> b
     if victim == keeper || v.phys == k.phys || k.gone || !streams_match(v, k) || (snap.mode == Mode::Compare && root_of(snap, keeper) != 0) {
         return false;
     }
+    // 有多个同内容文件时，同名附加流不一定同内容，继续找真正可用的候选。
+    if v.streams.as_ref().is_some_and(|s| !s.is_empty())
+        && check_streams(snap, victim, keeper, &Control::default()).is_err() { return false; }
     let (a, b) = (&volumes[root_of(snap, victim)], &volumes[root_of(snap, keeper)]);
     // 两个不同的网络盘上名字一样的文件，可能是同一个文件的两条路径，不能互相证明
     v.content != k.content
@@ -150,6 +179,7 @@ pub fn plan_similar(snap: &Snapshot, groups: &[Group], keys: &[u32], action: Act
 
 fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, keys: &[u32], action: Action) -> Plan {
     let volumes: Vec<Volume> = snap.roots.iter().map(|r| volume_of(r)).collect();
+    let omitted = exclusions(snap);
     let mut summary = Summary::default();
     let wanted: HashSet<u32> = keys.iter().copied().collect();
     let group_of: HashMap<u32, u32> = groups
@@ -190,11 +220,12 @@ fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, 
     };
     let blocked: Vec<_> = files.iter().filter_map(|&f| {
         let index = group_of[&f] as usize;
-        let mut left = groups[index].iter().copied().filter(|k| !files.contains(k));
+        if excluded(snap, f, &omitted) { return Some((f, "文件当前已在排除范围内，请重新扫描")); }
+        let mut left = groups[index].iter().copied().filter(|k| !files.contains(k) && !excluded(snap, *k, &omitted));
         let reason = if !left.clone().any(|k| snap.files[k as usize].phys != snap.files[f as usize].phys) {
             ALL_TICKED
         } else if !left.clone().any(|k| streams_match(&snap.files[f as usize], &snap.files[k as usize])) {
-            "保留文件没有对应的附加数据流，或附加数据无法核实"
+            "保留文件缺少对应的附加数据流或扩展属性，或附加数据无法核实"
         } else if let Some(visible) = similar {
             let g = &visible[index];
             let a = content(f);
@@ -209,6 +240,8 @@ fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, 
             "和实际留下的文件没有直接匹配，不能删除"
         } else if left.any(|k| can_vouch(snap, &volumes, f, k)) {
             return None;
+        } else if snap.files[f as usize].streams.as_ref().is_some_and(|s| !s.is_empty()) {
+            "没有同名同内容的附加数据流，或附加数据无法核实"
         } else if snap.mode == Mode::Compare && !groups[index].iter().any(|&k| root_of(snap, k) == 0) {
             "A 中没有可保留的文件"
         } else {
@@ -237,7 +270,20 @@ fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, 
         place.bytes += size;
     }
     summary.places = places.into_values().collect();
-    Plan { action, summary, files, group_of, groups, keepers }
+    let mut backups = HashMap::new();
+    if !keepers.is_empty() {
+        let affected: HashMap<_, _> = files.iter().map(|&f| (snap.files[f as usize].content, f)).collect();
+        for (id, copy) in snap.files.iter().enumerate() {
+            let key = id as u32;
+            let Some(&victim) = affected.get(&copy.content) else { continue };
+            if !copy.gone && !files.contains(&key) && !backups.contains_key(&copy.content)
+                && !excluded(snap, key, &omitted) && can_vouch(snap, &volumes, victim, key)
+                && verify_backup(snap, key) {
+                backups.insert(copy.content, key);
+            }
+        }
+    }
+    Plan { action, summary, files, group_of, groups, keepers, backups }
 }
 
 // ---------- 记录 ----------
@@ -343,6 +389,28 @@ struct Held {
     info: HandleInfo,
 }
 
+/// 逐一核实额外数据。保留同名同内容的流，并持有句柄直到主文件处理完毕。
+fn check_streams(snap: &Snapshot, victim: u32, keeper: u32, ctl: &Control) -> Result<Vec<File>, Stop> {
+    let path = snap.file_path(victim);
+    let missing = || Stop::Skip("附加数据流发生变化、无法读取或在保留文件中不存在，没有删除".into());
+    let names = winfs::named_streams(&path).ok_or_else(missing)?;
+    if Some(&names) != snap.files[victim as usize].streams.as_ref() { return Err(missing()); }
+    let mut handles = Vec::new();
+    for name in names {
+        let mut keep = winfs::open_guard(&format!("{}{name}", snap.file_path(keeper))).map_err(|_| missing())?;
+        let mut remove = winfs::open_to_recycle(&format!("{path}{name}")).map_err(|_| missing())?;
+        let read = |file: &mut File| {
+            let size = file.metadata().map_err(|_| missing())?.len();
+            hash_whole(file, size, ctl, &|_| ()).map_err(|e| match e {
+                ReadFail::Cancelled => Stop::Cancelled, _ => missing(),
+            })
+        };
+        if read(&mut keep)? != read(&mut remove)? { return Err(missing()); }
+        handles.extend([keep, remove]);
+    }
+    Ok(handles)
+}
+
 impl Worker<'_> {
     fn read_and_check(&self, mut file: File, path: &str, id: u32, keeper: Option<&HandleInfo>) -> Result<Held, Stop> {
         let record = &self.snap.files[id as usize];
@@ -352,8 +420,7 @@ impl Worker<'_> {
         }
         // 目录联接或盘符可能在扫描后被重新指向别处。核对已经打开的实际文件。
         let root = root_of(self.snap, id);
-        let relative = path[self.snap.roots[root].len()..].trim_start_matches('\\');
-        let expected = winfs::join(&self.snap.actual_roots[root], relative);
+        let expected = actual_path(self.snap, id, path);
         let actual = winfs::final_path(&file).map_err(|_| Stop::Skip("无法核实文件所在的实际目录".into()))?;
         if !crate::places::same_path(&actual, &expected) ||
             (self.snap.mode == Mode::Compare && root == 1 && crate::places::is_inside(&actual, &self.snap.actual_roots[0])) {
@@ -365,6 +432,10 @@ impl Worker<'_> {
         }
         if record.identity.is_some() && info.identity != record.identity {
             return Err(Stop::Skip("同一路径的文件已被替换，请重新扫描".into()));
+        }
+        if (keeper.is_some() || record.ea != EaState::Empty)
+            && (record.ea == EaState::Unknown || winfs::extended_attributes(&file) != record.ea) {
+            return Err(Stop::Skip("扩展属性已改变或无法核实，请重新扫描".into()));
         }
         if self.plan.files.contains(&id) {
             if info.links != record.links {
@@ -393,6 +464,10 @@ impl Worker<'_> {
 
     /// 找一份能留下的、完好的，并一直开着它：别的程序这时改不了也删不了它
     fn hold_keeper(&mut self, victim: u32) -> Result<(u32, Held), Stop> {
+        let omitted = exclusions(self.snap);
+        if excluded(self.snap, victim, &omitted) {
+            return Err(Stop::Skip("排除范围已变化，请重新扫描".into()));
+        }
         let mut options = if let Some(&chosen) = self.plan.keepers.get(&victim) {
             vec![chosen]
         } else {
@@ -401,6 +476,7 @@ impl Worker<'_> {
                 .filter(|k| !self.plan.files.contains(k) && can_vouch(self.snap, &self.volumes, victim, *k))
                 .collect()
         };
+        options.retain(|&k| !excluded(self.snap, k, &omitted));
         if let Some((keeper, held)) = self.verified.take() {
             if options.contains(&keeper) {
                 return Ok((keeper, held));
@@ -465,28 +541,6 @@ impl Worker<'_> {
         opened.map_err(|e| skip(Reason::of(&e)))
     }
 
-    /// 逐一核实额外数据。保留同名同内容的流，并持有句柄直到主文件处理完毕。
-    fn check_streams(&self, victim: u32, keeper: u32) -> Result<Vec<File>, Stop> {
-        let path = self.snap.file_path(victim);
-        let missing = || Stop::Skip("附加数据流发生变化、无法读取或在保留文件中不存在，没有删除".into());
-        let names = winfs::named_streams(&path).ok_or_else(missing)?;
-        if Some(&names) != self.snap.files[victim as usize].streams.as_ref() { return Err(missing()); }
-        let mut handles = Vec::new();
-        for name in names {
-            let mut keep = winfs::open_guard(&format!("{}{name}", self.snap.file_path(keeper))).map_err(|_| missing())?;
-            let mut remove = winfs::open_to_recycle(&format!("{path}{name}")).map_err(|_| missing())?;
-            let read = |file: &mut File| {
-                let size = file.metadata().map_err(|_| missing())?.len();
-                hash_whole(file, size, self.ctl, &|_| ()).map_err(|e| match e {
-                    ReadFail::Cancelled => Stop::Cancelled, _ => missing(),
-                })
-            };
-            if read(&mut keep)? != read(&mut remove)? { return Err(missing()); }
-            handles.extend([keep, remove]);
-        }
-        Ok(handles)
-    }
-
     fn remove_file(&mut self, victim: u32) -> Result<(), Stop> {
         let file = &self.snap.files[victim as usize];
         let path = self.snap.file_path(victim);
@@ -498,7 +552,24 @@ impl Worker<'_> {
         let opened = self.open_victim(&path)?;
         let held = self.read_and_check(opened, &path, victim, Some(&kept.info))?;
         self.ctl.checkpoint()?;
-        let _streams = self.check_streams(victim, keeper)?;
+        let _streams = check_streams(self.snap, victim, keeper, self.ctl)?;
+        // 确认时曾依赖一个未选中的相同副本。若它已失效，不能继续按旧的风险提示删除。
+        let backup = self.plan.backups.get(&file.content).copied();
+        let _backup = if let Some(id) = backup.filter(|&id| id != keeper) {
+            let copy = self.snap.file_path(id);
+            let changed = || Stop::Skip("确认后同内容备份已失效，可能只剩最后一份，请重新扫描并确认".into());
+            let open = winfs::open_guard(&copy).map_err(|_| changed())?;
+            match self.read_and_check(open, &copy, id, Some(&held.info)) {
+                Ok(h) => Some(h),
+                Err(Stop::Cancelled) => return Err(Stop::Cancelled),
+                Err(_) => return Err(changed()),
+            }
+        } else { None };
+        let omitted = exclusions(self.snap);
+        if [Some(victim), Some(keeper), backup].into_iter().flatten().any(|id| excluded(self.snap, id, &omitted)) {
+            return Err(Stop::Skip("排除范围已变化，请重新扫描".into()));
+        }
+        self.ctl.checkpoint()?;
         let start = self.log.begin(self.plan.action, &path, size, &self.snap.file_path(keeper))?;
         let removed = match self.plan.action {
             Action::Delete => winfs::delete_open_file(held.file).map_err(|e| skip(Reason::of(&e))),
@@ -580,7 +651,36 @@ pub fn execute(snap: &Snapshot, plan: &Plan, ctl: &Control, prog: &Progress, log
 /// 把处理结果记回快照：删掉的、已经不在的都不再列出
 pub fn apply(snap: &mut Snapshot, outcome: &Outcome) {
     for &f in &outcome.gone_files {
+        let record = &snap.files[f as usize];
+        if record.gone { continue; }
+        let side = root_of(snap, f).min(1);
+        snap.stats.files = snap.stats.files.saturating_sub(1);
+        snap.stats.bytes = snap.stats.bytes.saturating_sub(snap.file_size(record));
+        snap.stats.removed += 1;
+        snap.stats.sides[side].files = snap.stats.sides[side].files.saturating_sub(1);
         snap.files[f as usize].gone = true;
+    }
+    // B 的最后一份消失后，A 的对应项也不再是跨目录匹配。
+    if outcome.gone_files.is_empty() { return; }
+    for s in &mut snap.stats.sides {
+        s.matched = 0;
+        s.streams = 0;
+    }
+    for group in by_content(snap) {
+        if group.len() < 2 { continue; }
+        let first = &snap.files[group[0] as usize];
+        if !group.iter().any(|&id| snap.files[id as usize].phys != first.phys) { continue; }
+        if snap.mode == Mode::Compare && !group.iter().any(|&id| root_of(snap, id) != root_of(snap, group[0])) {
+            continue;
+        }
+        for id in group {
+            let record = &snap.files[id as usize];
+            let side = root_of(snap, id).min(1);
+            snap.stats.sides[side].matched += 1;
+            if record.ea != EaState::Empty || record.streams.as_ref().is_none_or(|s| !s.is_empty()) {
+                snap.stats.sides[side].streams += 1;
+            }
+        }
     }
 }
 

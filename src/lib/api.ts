@@ -111,6 +111,7 @@ export interface Group {
 
 export interface Stats {
   files: number;
+  removed: number;
   folders: number;
   bytes: number;
   seconds: number;

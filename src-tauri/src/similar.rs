@@ -67,10 +67,17 @@ impl Mark {
 pub struct Detail {
     gray: Vec<f32>,
     color: Vec<[f32; 2]>,
+    rgb: Vec<u8>,
 }
 
 impl Detail {
-    pub const BYTES: usize = SIDE * SIDE * 4 + COLOR * COLOR * 8;
+    pub const BYTES: usize = SIDE * SIDE * 7 + COLOR * COLOR * 8;
+
+    pub fn image(pixels: Vec<u8>) -> Detail {
+        let mut d = Self::new(&pixels);
+        d.rgb = pixels;
+        d
+    }
 
     /// `pixels` 是 128 × 128 的画面，每像素三个字节
     pub fn new(pixels: &[u8]) -> Detail {
@@ -85,7 +92,7 @@ impl Detail {
             c[0] += (b - y) * 0.564 / (cell * cell) as f32;
             c[1] += (r - y) * 0.713 / (cell * cell) as f32;
         }
-        Detail { gray, color }
+        Detail { gray, color, rgb: Vec::new() }
     }
 
     /// 只有明暗、没有颜色的画面，明暗拉到一样的范围，好和调过色的比
@@ -94,7 +101,7 @@ impl Detail {
         let mean = gray.iter().sum::<f32>() / n;
         let spread = (gray.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n).sqrt().max(1.0);
         gray.iter_mut().for_each(|v| *v = 128.0 + (*v - mean) * 50.0 / spread);
-        Detail { gray, color: Vec::new() }
+        Detail { gray, color: Vec::new(), rgb: Vec::new() }
     }
 
     pub fn mark(&self) -> Mark {
@@ -165,6 +172,31 @@ fn match_block(a: &Detail, b: &Detail, x: usize, y: usize, (mean, dev): (f32, f3
         product += p.iter().zip(q).map(|(p, q)| p * q).sum::<f32>();
     }
     (product / (BLOCK * BLOCK) as f32 - mean * other) / (dev * other_dev)
+}
+
+/// 亮度相近的标记可能只改变一个颜色通道。允许缩放导致的边缘插值，
+/// 但若存在超过另一张图邻域颜色范围的突变，交给用户核对。
+pub(crate) fn local_change(a: &Detail, b: &Detail) -> bool {
+    let excess = |pixels: &[u8], x: usize, y: usize, c: usize, v: u8| {
+        let (mut lo, mut hi) = (255, 0);
+        for j in y.saturating_sub(1)..=(y+1).min(SIDE-1) {
+            for i in x.saturating_sub(1)..=(x+1).min(SIDE-1) {
+                let n = pixels[3*(j*SIDE+i)+c];
+                lo = lo.min(n);
+                hi = hi.max(n);
+            }
+        }
+        v.abs_diff(v.clamp(lo, hi))
+    };
+    let mut changed = 0;
+    for (i, (&v, &w)) in a.rgb.iter().zip(&b.rgb).enumerate() {
+        if v.abs_diff(w) < 36 { continue; }
+        let (x, y, c) = (i/3%SIDE, i/3/SIDE, i%3);
+        let d = excess(&b.rgb, x, y, c, v).max(excess(&a.rgb, x, y, c, w));
+        changed += usize::from(d >= 36);
+        if d >= 80 || changed >= 6 { return true; }
+    }
+    false
 }
 
 /// 两幅画面有多像，0 到 100

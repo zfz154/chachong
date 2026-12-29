@@ -56,15 +56,23 @@ export default function App() {
 
   const unsaved = useRef<number | null>(null);
   const writing = useRef(Promise.resolve());
+  const retryWrite = useRef(false);
   const flush = useCallback(async () => {
-    if (unsaved.current === null) return writing.current;
-    clearTimeout(unsaved.current);
+    if (unsaved.current === null && !retryWrite.current) return writing.current;
+    if (unsaved.current !== null) clearTimeout(unsaved.current);
     unsaved.current = null;
+    retryWrite.current = false;
     const { result, ticks } = now.current;
     if (result) {
       const saved = r.toSave(result.finished, ticks);
-      writing.current = writing.current.catch(() => {}).then(() => api.saveTicks(saved));
-      await writing.current;
+      const write = writing.current.catch(() => {}).then(() => api.saveTicks(saved));
+      writing.current = write;
+      try {
+        await write;
+      } catch (e) {
+        if (writing.current === write) retryWrite.current = true;
+        throw e;
+      }
     }
   }, []);
   const change = useCallback(
@@ -310,18 +318,24 @@ export default function App() {
         setOpen({ kind: "closing" });
         return;
       }
-      await flush().catch(() => {});
+      try {
+        await flush();
+      } catch (e) {
+        event.preventDefault();
+        fail("勾选尚未保存，窗口已保留。请检查保存位置后重新关闭。" + String(e));
+      }
     });
     return () => void listening.then((stop) => stop());
-  }, [flush]);
+  }, [flush, fail]);
 
   const stopAndClose = async () => {
     try {
       await api.stopJob();
       while ((await api.jobStatus()).busy) await new Promise((done) => setTimeout(done, 100));
-      await flush().catch(() => {});
+      await flush();
       await getCurrentWindow().destroy();
     } catch (e) {
+      setOpen(null);
       fail(e);
     }
   };
@@ -338,8 +352,8 @@ export default function App() {
   const tally = useMemo(() => r.tally(groups, ticks), [groups, ticks]);
   const hidden = shown ? ticks.size - tally.keys.length : 0;
   // 只改正在看的这个列表的勾选
-  const tick = useCallback((next: r.Ticks, keys: Iterable<number>, defaults = false) => {
-    change(r.editTicks(now.current.ticks, tab, next, keys, defaults));
+  const tick = useCallback((next: r.Ticks, keys: Iterable<number>) => {
+    change(r.editTicks(now.current.ticks, tab, next, keys));
   }, [change, tab]);
 
   const actions = useMemo<ListActions>(
@@ -484,7 +498,7 @@ export default function App() {
               rows={rows}
               onExpand={(key) => setOpened(new Set(opened).add(key))}
               ticks={ticks}
-              onDefaults={() => tick(r.applyDefaults(groups, ticks), groups.flatMap(r.targetKeys), true)}
+              onDefaults={() => change(r.resetVisible(now.current.ticks, tab, groups))}
               onNone={() => tick(r.untick(groups, ticks), groups.flatMap(r.targetKeys))}
               onSettings={(next) => void update(next)}
               actions={actions}

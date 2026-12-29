@@ -1,6 +1,6 @@
 // 筛选、排序和勾选的规则。都是不碰界面的纯计算，测试在 results.test.ts。
 import type { Group, Item, Mode, Part, Plan, Result, SavedTicks, Tab } from "./api.ts";
-import { duration, fullPath } from "./format.ts";
+import { duration, fullPath, pathCase } from "./format.ts";
 
 // ---------- 类型 ----------
 
@@ -67,14 +67,14 @@ export interface Filter {
 export const NO_FILTER: Filter = { category: "files", text: "", kind: "all", minSize: 0, sort: "saving" };
 
 export function visibleGroups(result: Result, f: Filter): Group[] {
-  const words = f.text.toLowerCase().split(/\s+/).filter(Boolean);
-  const dirs = words.length ? result.dirs.map((d) => d.toLowerCase()) : [];
+  const words = pathCase(f.text).split(/\s+/).filter(Boolean);
+  const dirs = words.length ? result.dirs.map(pathCase) : [];
   if (f.category === "skips") return [];
   const kind = f.category === "files" ? f.kind : "all";
   const matches = (i: Item) => {
     if (i.size < f.minSize || (kind !== "all" && kindOf(i.name) !== kind)) return false;
     if (!words.length) return true;
-    const path = fullPath(dirs[i.dir], i.name.toLowerCase());
+    const path = fullPath(dirs[i.dir], pathCase(i.name));
     return words.every((w) => path.includes(w));
   };
   const shown: Group[] = [];
@@ -256,6 +256,15 @@ export function applyDefaults(groups: Group[], ticks: Ticks): Ticks {
     }
   }
   return next;
+}
+
+/** 恢复可见默认时，为防整组全删而实际留下的文件也必须随勾选一起保存。 */
+export function resetVisible(all: AllTicks, tab: Tab, groups: Group[]): AllTicks {
+  const next = applyDefaults(groups, all[tab]);
+  const items = groups.flatMap(targets);
+  const reset = editTicks(all, tab, next, items.map((i) => i.key), true);
+  const preserved = items.filter((i) => i.tick && !next.has(i.key));
+  return preserved.length ? editTicks(reset, tab, next, preserved.map((i) => i.key)) : reset;
 }
 
 /** 上次保存的勾选，去掉已经不在列表里的，也不允许哪一组被全部勾上 */

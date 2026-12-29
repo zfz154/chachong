@@ -157,23 +157,23 @@ function Summary({ result, tab }: { result: Result; tab: Tab }) {
         </>
       ) : result.mode === "find" ? (
         <p>
-          扫描时查了 <b>{count(s.files)}</b> 个文件（{size(s.bytes)}），现在
+          {s.removed > 0 ? "清单现剩" : "扫描时查了"} <b>{count(s.files)}</b> 个文件（{size(s.bytes)}），现在
           {groups.length > 0 ? (
             <>
               有 <b>{count(groups.length)}</b> 组重复，最多能省 <b>{size(saving)}</b>
             </>
           ) : (
-            "没有查到重复的文件"
+            s.removed > 0 ? "清单中已没有重复组" : "没有查到重复的文件"
           )}
         </p>
       ) : (
         <>
           <p>
-            B 侧发现 <b>{count(b.files)}</b> 个文件，与 A 侧主内容相同的 <b>{count(b.matched)}</b> 个，未匹配 {count(b.files - b.matched - b.unchecked)} 个，未核验 {count(b.unchecked)} 个。A 侧发现 {count(a.files)} 个，全部保留。
+            B 侧{s.removed > 0 ? "现剩" : "发现"} <b>{count(b.files)}</b> 个文件，与 A 侧主内容相同的 <b>{count(b.matched)}</b> 个，未匹配 {count(Math.max(0, b.files - b.matched - b.unchecked))} 个，未核验 {count(b.unchecked)} 个。A 侧{s.removed > 0 ? "现剩" : "发现"} {count(a.files)} 个，全部保留。
           </p>
           {(a.streams > 0 || b.streams > 0) && (
             <p className="callout">
-              匹配文件中，A 侧 {count(a.streams)} 个、B 侧 {count(b.streams)} 个含附加数据或无法确认。主内容相同不代表附加数据已备份。
+              匹配文件中，A 侧 {count(a.streams)} 个、B 侧 {count(b.streams)} 个含附加数据流、扩展属性或无法确认。主内容相同不代表附加数据已备份。
             </p>
           )}
           {partial && (
@@ -185,7 +185,7 @@ function Summary({ result, tab }: { result: Result; tab: Tab }) {
           )}
         </>
       )}
-      {tab === "files" && <p className="muted">{when}</p>}
+      {tab === "files" && <p className="muted">{when}{s.removed > 0 && `，已从清单移除 ${count(s.removed)} 份。剩余数量按本次处理结果更新，磁盘后续变化请重扫。`}</p>}
       {tab !== "files" && s.limited && <p className="callout">部分相似候选未逐一核对，可缩小范围重扫。</p>}
       {related > 0 && <p className="muted">另有 {count(related)} 个直接匹配，只供查看，不参与本组删除。</p>}
     </div>
@@ -306,7 +306,7 @@ export function ResultsPane(p: {
           {all.length === 0 ? (
             <>
               <Icon name="check" size={40} />
-              <h1>{tab !== "files" ? `没有查到${LIKE[tab]}${ending(tab)}` : result.mode === "find" ? "没有查到重复的文件" : b.matched > 0 ? "已匹配的文件都处理完了" : "未查到两边相同的文件"}</h1>
+              <h1>{tab !== "files" ? `没有查到${LIKE[tab]}${ending(tab)}` : result.stats.removed > 0 ? "清单中已没有重复组" : result.mode === "find" ? "没有查到重复的文件" : b.matched > 0 ? "没有可清理的独立副本" : "未查到两边相同的文件"}</h1>
               {result.stats.skipped > 0 && <p className="muted">有 {count(result.stats.skipped)} 个没能检查，在左边“没能检查”里。</p>}
             </>
           ) : (

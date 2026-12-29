@@ -362,7 +362,7 @@ struct Builder<'a> {
 
 fn protect_flag(protect: Option<Protect>) -> u32 {
     match protect {
-        Some(Protect::Program) => FLAG_PROGRAM,
+        Some(Protect::Program | Protect::Portable) => FLAG_PROGRAM,
         Some(Protect::Project) => FLAG_PROJECT,
         Some(Protect::AppData) => FLAG_APP_DATA,
         None => 0,
@@ -404,7 +404,7 @@ impl Builder<'_> {
         if file.links > 1 {
             flags |= FLAG_HARD_LINK;
         }
-        if file.streams.as_ref().is_none_or(|names| !names.is_empty()) {
+        if file.ea != EaState::Empty || file.streams.as_ref().is_none_or(|names| !names.is_empty()) {
             flags |= FLAG_STREAM;
         }
         if self.mixed_format.contains(&file.content) {
@@ -529,10 +529,12 @@ fn quality(media: &Media, size: u64) -> (i64, i64) {
     (pixels, (media.kbps as f64 * worth) as i64)
 }
 
-fn media_warning(current: &Media, kept: &Media, different: u8, same_pixels: bool) -> Option<String> {
+pub(crate) fn media_warning(current: &Media, kept: &Media, different: u8, same_pixels: bool) -> Option<String> {
     if current.seconds == 0.0 {
         let mut notes = Vec::new();
         if current.cover || kept.cover { notes.push("包含独立封面，请连同动画核对".into()); }
+        if current.motion || kept.motion { notes.push("动态照片内嵌视频未核实".into()); }
+        if current.annotation != kept.annotation { notes.push("拍摄信息、图片说明或其他元数据不同".into()); }
         if current.frame_ms != kept.frame_ms { notes.push("各帧停留时间不同".into()); }
         if current.loops != kept.loops { notes.push("动画循环次数不同".into()); }
         if current.frames > 1 || kept.frames > 1 {
@@ -540,13 +542,14 @@ fn media_warning(current: &Media, kept: &Media, different: u8, same_pixels: bool
         }
         if current.alpha != kept.alpha { notes.push("透明度不同，请核对透明背景和图层边缘".into()); }
         if current.color_profile != kept.color_profile { notes.push("色彩配置不同，显示颜色可能不同".into()); }
-        if notes.is_empty() && !same_pixels && (current.flat_graphic || kept.flat_graphic
+        if notes.is_empty() && !same_pixels && (different != 0 || current.flat_graphic || kept.flat_graphic
             || (current.width, current.height) == (kept.width, kept.height)) {
             notes.push("请放大核对文字、金额和局部标记".into());
         }
         return (!notes.is_empty()).then(|| notes.join("，"));
     }
     let mut warnings = Vec::new();
+    if current.chapters || kept.chapters { warnings.push("包含章节，标题和时间未核实"); }
     if current.attachments || kept.attachments { warnings.push("含附件、封面或数据轨，未核实内容"); }
     if current.video_alpha || kept.video_alpha { warnings.push("视频含透明通道，透明度未逐帧核实"); }
     if current.seconds.max(kept.seconds) > 60.0 { warnings.push("长视频仅抽样比对，未逐帧核实"); }
@@ -579,12 +582,12 @@ fn media_warning(current: &Media, kept: &Media, different: u8, same_pixels: bool
         notes.push(format!("较长版本多 {gap:.3} 秒，尾段未核实"));
     }
     if different == u8::MAX {
-        notes.push("多处画面差异或未能完成逐帧核对".into());
+        notes.push("多处画面差异、显示时刻不同或未能完成逐帧核对".into());
     } else if different != 0 {
         let times = (0..crate::look::MOMENTS).filter(|&i| different & (1 << i) != 0)
             .map(|i| format!("{:.2}", (i as f32 + 0.5) * shorter / crate::look::MOMENTS as f32))
             .collect::<Vec<_>>().join("、");
-        notes.push(format!("约 {times} 秒处画面差异大或无法比对"));
+        notes.push(format!("约 {times} 秒处画面差异、显示时刻不同或无法比对"));
     }
     (!notes.is_empty()).then(|| notes.join("，"))
 }
@@ -730,7 +733,8 @@ fn similar_groups(b: &mut Builder, by_content: &[Vec<u32>], kind: Kind, ai: bool
                 item.keep = item.key == unit.keeper;
                 if !docs && !item.keep {
                     let mask = different.get(&(content.min(unit.content), content.max(unit.content))).copied().unwrap_or(0);
-                    item.media_warning = item.media.as_ref().zip(snap.contents[unit.content as usize].media.as_ref())
+                    let keeper = snap.files[unit.keeper as usize].content;
+                    item.media_warning = item.media.as_ref().zip(snap.contents[keeper as usize].media.as_ref())
                         .and_then(|(m, kept)| media_warning(m, kept, mask, content == unit.content));
                 }
                 // 多页图片和音轨、字幕有差异的视频，由用户看过再定。
@@ -987,6 +991,28 @@ fn sound_quality(song: &Song) -> (bool, i64) {
     (false, (song.kbps * worth / 16.0).round() as i64)
 }
 
+pub(crate) fn song_facts(s: &Song, kept: &Song, only: f32, lacks: f32, other: bool) -> SongFacts {
+    let mut warnings = Vec::new();
+    if s.tracks.max(kept.tracks) > 1 {
+        warnings.push("多音轨录音只比了首条音轨，其他音轨未核对");
+    }
+    if s.side_signal != kept.side_signal {
+        warnings.push("左右声道差分不同，请核对立体声内容");
+    }
+    SongFacts {
+        tracks: s.tracks,
+        track_warning: (!warnings.is_empty()).then(|| warnings.join("，")),
+        seconds: s.seconds,
+        kbps: s.kbps,
+        codec: s.codec.clone(),
+        lossless: s.lossless,
+        only,
+        lacks,
+        better: sound_quality(s) > sound_quality(kept),
+        other,
+    }
+}
+
 fn song_groups(b: &mut Builder, by_content: &[Vec<u32>]) -> Vec<Group> {
     let snap = b.snap;
     let level = b.prefs.level;
@@ -1016,28 +1042,22 @@ fn song_groups(b: &mut Builder, by_content: &[Vec<u32>]) -> Vec<Group> {
         let twin = twins.get(&(c, keep));
         item.score = item.score.map(|s| twin.map_or(s, |t| t.0.score));
         let (only, lacks) = twin.map_or((0.0, 0.0), |t| t.1);
-        let mut warnings = Vec::new();
-        if s.tracks.max(song(keep).unwrap().tracks) > 1 {
-            warnings.push("多音轨录音只比了首条音轨，其他音轨未核对");
-        }
-        if s.side_signal != song(keep).unwrap().side_signal {
-            warnings.push("左右声道差分不同，请核对立体声内容");
-            item.score = None;
-        }
-        item.song = Some(SongFacts {
-            tracks: s.tracks,
-            track_warning: (!warnings.is_empty()).then(|| warnings.join("，")),
-            seconds: s.seconds,
-            kbps: s.kbps,
-            codec: s.codec.clone(),
-            lossless: s.lossless,
-            only,
-            lacks,
-            better: sound_quality(s) > sound_quality(song(keep).unwrap()),
-            other: twin.is_some_and(|t| t.0.score < crate::songs::SAME),
-        });
+        let kept = song(keep).unwrap();
+        if s.side_signal != kept.side_signal { item.score = None; }
+        item.song = Some(song_facts(s, kept, only, lacks, twin.is_some_and(|t| t.0.score < crate::songs::SAME)));
     };
     star_groups(b, by_content, &near, order, facts, Why::BestSound)
+}
+
+pub(crate) fn setup_facts(s: &Setup, k: &Setup, same: bool) -> SetupFacts {
+    let age = match setups::newer(s, k) {
+        _ if same => Age::Same,
+        Some(Ordering::Less) => Age::Older,
+        Some(Ordering::Equal) => Age::Same,
+        Some(Ordering::Greater) => Age::Newer,
+        None => Age::Unknown,
+    };
+    SetupFacts { name: s.name.clone(), version: s.version.clone(), age, major: setups::other_major(s, k), renamed: s.stem != k.stem }
 }
 
 fn setup_groups(b: &mut Builder, by_content: &[Vec<u32>]) -> Vec<Group> {
@@ -1059,14 +1079,7 @@ fn setup_groups(b: &mut Builder, by_content: &[Vec<u32>]) -> Vec<Group> {
     let order = |c: u32| std::cmp::Reverse(wins.get(&c).copied().unwrap_or(0));
     let facts = |item: &mut Item, c: u32, keep: u32| {
         let (s, k) = (setup(c).unwrap(), setup(keep).unwrap());
-        let age = match setups::newer(s, k) {
-            _ if c == keep => Age::Same,
-            Some(Ordering::Less) => Age::Older,
-            Some(Ordering::Equal) => Age::Same,
-            Some(Ordering::Greater) => Age::Newer,
-            None => Age::Unknown,
-        };
-        item.setup = Some(SetupFacts { name: s.name.clone(), version: s.version.clone(), age, major: setups::other_major(s, k), renamed: s.stem != k.stem });
+        item.setup = Some(setup_facts(s, k, c == keep));
     };
     star_groups(b, by_content, &near, order, facts, Why::NewestVersion)
 }
@@ -1125,8 +1138,7 @@ pub fn build(snap: &Snapshot, prefs: &Prefs) -> View {
         if files.len() > 1 {
             let ext = |&key: &u32| crate::places::extension(&snap.files[key as usize].name);
             let first = ext(&files[0]);
-            if files.iter().skip(1).any(|key| ext(key) != first)
-                && files.iter().any(|&key| crate::look::kind_of(&snap.files[key as usize].name).is_some()) {
+            if files.iter().skip(1).any(|key| ext(key) != first) {
                 b.mixed_format.insert(snap.files[files[0] as usize].content);
             }
         }
@@ -1157,6 +1169,16 @@ pub fn build(snap: &Snapshot, prefs: &Prefs) -> View {
         group.items.sort_by_cached_key(|i| (!i.keep, i.side, join(&b.paths[i.dir as usize], &i.name).to_lowercase()));
     }
     groups.sort_by(|a, b| b.saving.cmp(&a.saving));
+    // 每一类各用自己的副本名，防止视频筛选把同字节的音乐别名替换掉。
+    let mut song_files = vec![Vec::new(); by_content.len()];
+    for (id, c) in snap.contents.iter().enumerate() {
+        if c.song.is_some() {
+            song_files[id].extend(by_content[id].iter().copied().filter(|&key|
+                crate::look::kind_of(&snap.files[key as usize].name) == Some(Kind::Song)));
+        }
+    }
+    let songs = song_groups(&mut b, &song_files);
+    drop(song_files);
     // 同字节的 BAK、DAT 等备份只出现在相同文件列表，不进入媒体删除组。
     for (files, c) in by_content.iter_mut().zip(&snap.contents) {
         if let Some(media) = &c.media {
@@ -1171,7 +1193,6 @@ pub fn build(snap: &Snapshot, prefs: &Prefs) -> View {
     let mut ai = similar_groups(&mut b, &by_content, Kind::Image, true);
     ai.extend(similar_groups(&mut b, &by_content, Kind::Video, true));
     ai.sort_by(|a, b| b.saving.cmp(&a.saving).then(a.items[0].key.cmp(&b.items[0].key)));
-    let songs = song_groups(&mut b, &by_content);
     let setups = setup_groups(&mut b, &by_content);
     View { dirs: b.paths, groups, images, videos, clips, ai, docs, songs, setups }
 }

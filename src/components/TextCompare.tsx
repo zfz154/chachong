@@ -111,9 +111,11 @@ export function TextCompare({ result, groups, start, ticks, readOnly = false, on
           <p className="muted">
             {good.places.length > 0
               ? `下面是 ${count(good.places.length + good.more_places)} 处不同，标了颜色的字是另一份没有的。`
-              : "提取的文字未见差异。"}
+              : good.a.only || good.b.only
+                ? "有独有字词未能定位，请打开原件核对。"
+                : "提取的文字未见差异。"}
             {good.moved > 0 && `另有 ${count(good.moved)} 处只是断句或先后顺序不同。`}
-            一般标点、空格、换行、图片和排版没有比。请核对原件中的关键数字和符号。
+            长段落只显示差异附近的文字。一般标点、空格、换行、图片和排版没有比。请核对原件中的关键数字和符号。
           </p>
           {good.places.map((p, i) => (
             <section className="place" key={i}>

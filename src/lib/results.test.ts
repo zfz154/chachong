@@ -14,6 +14,31 @@ const group = (items: Item[], extra: Partial<Group> = {}): Group => ({
 });
 const result = (groups: Group[], dirs = ["D:\\照片", "E:\\备份"]) => ({ groups, dirs }) as unknown as Result;
 
+test("恢复筛选内默认时保住最后一份，切换模式和重启不反转", () => {
+  const g = group([item(1, false, "alpha.dat"), item(2, true, "bravo.dat")]);
+  const src = snapshot({ groups: [g] });
+  const base = r.chooseTicks(null, r.NO_TICKS, src);
+  const edited = r.editTicks(base, "files", r.keepOnly(g, base.files, 2), [1, 2]);
+  const shown = r.visibleGroups(src, { ...r.NO_FILTER, text: "bravo.dat" });
+  const reset = r.resetVisible(edited, "files", shown);
+  assert.deepEqual([...reset.files], [1]);
+  assert.deepEqual([...(reset.kept?.files ?? [])], [2]);
+  const saved = r.toSave(src.finished, reset);
+  const restored = r.chooseTicks(null, r.NO_TICKS, { ...src, ticks: saved });
+  assert.deepEqual([...restored.files], [1]);
+  assert.deepEqual([...r.resetVisible(restored, "files", [g]).files], [2]);
+});
+
+test("界面路径匹配不折叠可以共存于 NTFS 的 Unicode 名称", () => {
+  for (const [a, b] of [["K", "K"], ["Å", "Å"], ["İ", "i\u0307"]]) {
+    assert.ok(!samePath("D:\\" + a, "D:\\" + b));
+    assert.ok(!isInside("d:\\" + a + "\\子", "D:\\" + b));
+    const g = group([item(1, false, "main.dat", 0), item(2, true, "copy.dat", 1)]);
+    const onlyA = r.visibleGroups(result([g], ["D:\\" + a, "D:\\" + b]), { ...r.NO_FILTER, text: "D:\\" + a });
+    assert.deepEqual(onlyA.flatMap(r.targetKeys), [1]);
+  }
+});
+
 test("一组里总有一份勾不上", () => {
   const g = group([item(2, false), item(4, true), item(6, true)]);
   const ticks = r.applyDefaults([g], new Set());

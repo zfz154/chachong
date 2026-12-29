@@ -52,7 +52,7 @@ fn normalized(tokens: &[Token]) -> Hash {
     let mut h = blake3::Hasher::new();
     for t in tokens {
         h.update(&t.hash.to_le_bytes());
-        h.update(&[t.ends as u8]);
+        h.update(&[t.ends as u8, t.table_end as u8]);
     }
     *h.finalize().as_bytes()
 }
@@ -93,7 +93,14 @@ fn sketch(spans: &[u64]) -> (u32, Vec<u64>) {
 fn candidate_marks(tokens: &[Token]) -> (u32, Vec<u64>) {
     const SEED: usize = 4;
     const WIDTH: usize = SHORTEST - SEED + 1;
-    let ids = windows(tokens, SEED);
+    let mut ids = windows(tokens, SEED);
+    // 短行的最后一个词往往是单价。只靠连续四词会让每个片段都包含价格。
+    // 补充行内序号和品名的记号，候选仍要逐词核实全部单元格。
+    for row in tokens.split_inclusive(|t| t.table_end) {
+        if row.len() >= 3 && row.last().is_some_and(|t| t.table_end) {
+            ids.push(row[..row.len()-1].iter().fold(41, |s, t| mix(s ^ t.hash)));
+        }
+    }
     let (level, mut marks) = sketch(&ids);
     if level == 0 { return (level, marks); }
     let mut queue = VecDeque::<usize>::with_capacity(WIDTH);
@@ -173,14 +180,41 @@ pub struct Sheet {
     ends: Vec<bool>,
     words: Vec<u64>,
     spans: Vec<(u64, u32)>,
+    rows: Vec<std::ops::Range<usize>>,
 }
 
 impl Sheet {
     pub fn new(tokens: &[Token]) -> Sheet {
         let mut spans: Vec<(u64, u32)> = spans(tokens).into_iter().zip(0..).collect();
         spans.sort_unstable();
-        Sheet { ends: tokens.iter().map(|t| t.ends).collect(), words: tokens.iter().map(|t| t.hash).collect(), spans }
+        let mut rows = Vec::new();
+        let mut first = 0;
+        for (i, token) in tokens.iter().enumerate() {
+            if token.table_end {
+                if i >= first + 2 { rows.push(first..i + 1); }
+                first = i + 1;
+            }
+        }
+        Sheet { ends: tokens.iter().map(|t| t.ends || t.table_end).collect(), words: tokens.iter().map(|t| t.hash).collect(), spans, rows }
     }
+}
+
+// 行的公共部分必须逐词相等。相同序号及品名重复出现时，每一行只配一次。
+fn table_coverage(a: &Sheet, b: &Sheet) -> (Vec<bool>, Vec<bool>) {
+    let mut rows: HashMap<&[u64], VecDeque<usize>> = HashMap::new();
+    for row in &b.rows {
+        rows.entry(&b.words[row.start..row.end-1]).or_default().push_back(row.start);
+    }
+    let (mut left, mut right) = (vec![false; a.words.len()], vec![false; b.words.len()]);
+    for row in &a.rows {
+        if let Some(start) = rows.get_mut(&a.words[row.start..row.end-1]).and_then(VecDeque::pop_front) {
+            for (i, j) in row.clone().zip(start..) {
+                left[i] = a.words[i] == b.words[j];
+                right[j] = left[i];
+            }
+        }
+    }
+    (left, right)
 }
 
 /// 0 未匹配，1 匹配段开头，2 匹配段内部。
@@ -258,6 +292,13 @@ pub fn covered(a: &Sheet, b: &Sheet) -> (Vec<bool>, Vec<bool>) {
         }
     }
     let (left, right) = (finish(&left, &a.ends), finish(&right, &b.ends));
+    if x.len() != y.len() && !a.rows.is_empty() && !b.rows.is_empty() {
+        let (l, r) = table_coverage(a, b);
+        let count = |v: &[bool]| v.iter().filter(|&&x| x).count();
+        if count(&l) > count(&left) && count(&r) > count(&right) {
+            return (l, r);
+        }
+    }
     // 等长表格的数值密集变化，或两处改字之间不足八个词，会令共同短语无法定位。
     // 只在逐位置精确相同的字词占多数、且两边都比片段法覆盖得更多时采用这一对齐。
     // 仍优先保留片段法找到的整章移动或句中插入。

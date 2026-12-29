@@ -7,6 +7,7 @@ use chrono::{Local, TimeZone};
 use rust_xlsxwriter::{Format, FormatAlign, Workbook, Worksheet, XlsxError};
 
 use crate::model::{Mode, Part, Snapshot};
+use crate::remove::{plan_similar, Action};
 use crate::store::Ticks;
 use crate::view::*;
 
@@ -46,7 +47,7 @@ fn note(item: &Item) -> String {
         (FLAG_PROJECT, "在项目文件夹里"),
         (FLAG_APP_DATA, "在软件数据文件夹里"),
         (FLAG_HARD_LINK, "硬链接，删了不省空间"),
-        (FLAG_STREAM, "有附加数据流或未能核实，不自动勾选"),
+        (FLAG_STREAM, "有附加数据流、扩展属性或未能核实，不自动勾选"),
         (FLAG_FORMAT, "副本的文件格式不一致，请先检查"),
         (FLAG_RUNS, "可执行文件，不自动勾选"),
         (FLAG_MAYBE_SAME, "可能是同一个文件的两条路径"),
@@ -71,6 +72,22 @@ fn places(parts: &[Part]) -> String {
         }
     };
     parts.iter().map(|p| format!("{} 到 {}", clock(p.at), clock(p.at + p.seconds))).collect::<Vec<_>>().join("；")
+}
+
+/// 位置检测有约一秒的边缘误差。反向对比也只能计入两份视频中实际存在的重叠区间。
+fn clip_comparison(parts: &[Part], reverse: bool, seconds: f32, kept_seconds: f32) -> ClipFacts {
+    let mut intervals: Vec<Part> = parts.iter().filter_map(|p| {
+        let (from, at) = if reverse { (p.at, p.from) } else { (p.from, p.at) };
+        let length = p.seconds.min(seconds - from).min(kept_seconds - at);
+        (length > 0.0).then_some(Part { from, at, seconds: length })
+    }).collect();
+    intervals.sort_by(|x, y| x.from.total_cmp(&y.from));
+    let (mut end, mut covered) = (0.0_f32, 0.0_f32);
+    for p in &intervals {
+        covered += (p.from + p.seconds - end.max(p.from)).max(0.0);
+        end = end.max(p.from + p.seconds);
+    }
+    ClipFacts { parts: intervals, missing: (seconds - covered).max(0.0), sharper: false }
 }
 
 /// AI 找到的一份和留下的那份有什么不同
@@ -164,6 +181,10 @@ fn write_groups(
     similar: bool,
     styles: &Styles,
 ) -> Result<(), XlsxError> {
+    // 实际能作保留依据的文件由删除方案决定，不能直接沿用自动建议的方向。
+    let keepers = if similar && !ticked.is_empty() {
+        plan_similar(snap, groups, ticked, Action::Delete).keepers
+    } else { HashMap::new() };
     let ticked: HashSet<u32> = ticked.iter().copied().collect();
     let compare = snap.mode == Mode::Compare;
     let mut columns = vec![("组号", 7.0), ("处理", 9.0)];
@@ -173,29 +194,38 @@ fn write_groups(
     columns.extend([("名称", 38.0), ("所在文件夹", 60.0), ("大小", 11.0), ("字节数", 16.0), ("修改日期", 17.0)]);
     let docs = title == "相似文档";
     let mut normal = HashMap::new();
-    let mut differences = HashMap::new();
-    if docs {
-        for set in &snap.normalized {
-            for &id in set { normal.insert(id, set[0]); }
-        }
-        for pair in &snap.pairs {
-            if let Some((left, right)) = pair.missing {
-                differences.insert((pair.a, pair.b), (left, right));
-            }
-        }
-    }
-    let content = |item: &Item| {
-        let id = snap.files[item.key as usize].content;
-        normal.get(&id).copied().unwrap_or(id)
-    };
     let clips = title == "视频片段";
     let ai = title == "AI 认为像";
     let songs = title == "同一首歌";
     let setups = title == "新旧安装包";
-    if docs {
-        columns.extend([("字数", 11.0), ("留下的那份没有的字数", 20.0), ("留下的那份多出的字数", 20.0), ("实际参照文件", 64.0)]);
+    let pictures = title == "相似图片" || ai;
+    if docs || pictures {
+        for set in if docs { &snap.normalized } else { &snap.pixel_groups } {
+            for &id in set { normal.insert(id, set[0]); }
+        }
+    }
+    let content = |key: u32| {
+        let id = snap.files[key as usize].content;
+        normal.get(&id).copied().unwrap_or(id)
+    };
+    let key = |a: u32, b: u32| (a.min(b), a.max(b));
+    let mut pairs = HashMap::new();
+    let mut twins = HashMap::new();
+    let mut clips_by_key = HashMap::new();
+    let mut ai_by_key = HashMap::new();
+    if songs {
+        twins.extend(snap.songs.iter().map(|p| (key(p.a, p.b), p)));
     } else if clips {
-        columns.extend([("在长视频的什么位置", 30.0), ("找不到的秒数", 13.0), ("画面", 13.0), ("时长（秒）", 11.0)]);
+        clips_by_key.extend(snap.clips.iter().map(|p| (key(p.a, p.b), p)));
+    } else if ai {
+        ai_by_key.extend(snap.ai.iter().map(|p| (key(p.a, p.b), p)));
+    } else if similar && !setups {
+        pairs.extend(snap.pairs.iter().filter(|p| p.missing.is_some() == docs).map(|p| (key(p.a, p.b), p)));
+    }
+    if docs {
+        columns.extend([("字数", 11.0), ("留下的那份没有的字数", 20.0), ("留下的那份多出的字数", 20.0)]);
+    } else if clips {
+        columns.extend([("在参照视频中的位置", 30.0), ("本片未匹配秒数（约）", 22.0), ("画面", 13.0), ("时长（秒）", 11.0)]);
     } else if ai {
         columns.extend([("位置对得上的程度", 17.0), ("画面有什么不同", 34.0), ("画面", 13.0), ("时长（秒）", 11.0)]);
     } else if songs {
@@ -205,7 +235,8 @@ fn write_groups(
     } else if similar {
         columns.extend([("和留下的有多像", 15.0), ("画面", 13.0), ("时长（秒）", 11.0)]);
     }
-    columns.push(("备注", 30.0));
+    if similar { columns.push(("实际参照文件", 64.0)); }
+    columns.push(("备注", 44.0));
 
     let plain = Format::new();
     let first = book.worksheets().len();
@@ -226,8 +257,65 @@ fn write_groups(
         } else {
             (&plain, &styles.date, &styles.number)
         };
-        let remaining: Vec<_> = group.items.iter().filter(|i| !ticked.contains(&i.key)).collect();
+        let first = group.items.iter().find(|i| !ticked.contains(&i.key));
         for item in &group.items {
+            let a = content(item.key);
+            let reference = if ticked.contains(&item.key) {
+                keepers.get(&item.key).copied()
+            } else {
+                // 未勾选的行也保留其直接对比结果。不能与第一份直接比较时仅列自身。
+                first.filter(|r| content(r.key) == a || group.direct.contains(&key(a, content(r.key))))
+                    .map(|r| r.key).or(Some(item.key))
+            };
+            let b = reference.map(content).unwrap_or(a);
+            let ids = key(a, b);
+            let current = &snap.contents[a as usize];
+            let kept = &snap.contents[b as usize];
+            let own = reference == Some(item.key);
+            let mut verified = reference.is_some();
+            let mut details;
+            let item = if similar {
+                details = item.clone();
+                details.media_warning = None;
+                details.score = None;
+                details.clip = None;
+                details.ai = None;
+                if !own && verified {
+                    if a == b {
+                        details.score = Some(100.0);
+                    } else if songs {
+                        if let Some(t) = twins.get(&ids) {
+                            let (only, lacks) = if a == t.a { t.gone } else { (t.gone.1, t.gone.0) };
+                            details.song = Some(song_facts(current.song.as_ref().unwrap(), kept.song.as_ref().unwrap(),
+                                only, lacks, t.score < crate::songs::SAME));
+                        } else { verified = false; }
+                    } else if setups {
+                        details.setup = Some(setup_facts(current.setup.as_ref().unwrap(), kept.setup.as_ref().unwrap(), false));
+                    } else if clips {
+                        if let Some(c) = clips_by_key.get(&ids) {
+                            details.clip = Some(clip_comparison(&c.parts, a != c.a, current.media.as_ref().unwrap().seconds,
+                                kept.media.as_ref().unwrap().seconds));
+                        } else { verified = false; }
+                    } else if ai {
+                        if let Some(p) = ai_by_key.get(&ids) {
+                            let share = Some(p.place.w * p.place.h * 100.0).filter(|s| *s < 96.0);
+                            let inside = (p.a == a) == p.first_inside;
+                            details.score = Some(p.score);
+                            details.ai = Some(AiFacts { mirrored: p.place.mirrored, turned: p.place.turns != 0,
+                                part: share.filter(|_| inside), more: share.filter(|_| !inside) });
+                        } else { verified = false; }
+                    } else if let Some(p) = pairs.get(&ids) {
+                        details.score = Some(p.score);
+                    } else { verified = false; }
+                    if verified && !docs && !setups && !songs && !clips {
+                        let mask = pairs.get(&ids).map_or(0, |p| p.differing_frames);
+                        details.media_warning = details.media.as_ref().zip(kept.media.as_ref())
+                            .and_then(|(m, k)| media_warning(m, k, mask, a == b));
+                    }
+                }
+                &details
+            } else { item };
+            let no_data = if verified { "—" } else { "未核验" };
             let mut col = 0;
             let mut next = || {
                 col += 1;
@@ -249,45 +337,41 @@ fn write_groups(
             };
             if let (true, Some(text_facts)) = (docs, item.text) {
                 sheet.write_number_with_format(row, next(), text_facts.chars as f64, number)?;
-                // 与删除方案一样，按组内顺序找实际保留、且直接匹配的一份。
-                let a = content(item);
-                let comparison = remaining.iter().find_map(|reference| {
-                    let b = content(reference);
+                if verified {
                     let (only, lacks) = if a == b { (0, 0) } else {
-                        if !group.direct.contains(&(a.min(b), a.max(b))) { return None; }
-                        differences.get(&(a, b)).copied()
-                            .or_else(|| differences.get(&(b, a)).map(|&(x, y)| (y, x)))?
+                        let p = pairs[&ids];
+                        let (x, y) = p.missing.unwrap();
+                        if a == p.a { (x, y) } else { (y, x) }
                     };
-                    Some((only, lacks, reference.key))
-                });
-                if let Some((only, lacks, reference)) = comparison {
                     for n in [only, lacks] {
                         sheet.write_number_with_format(row, next(), n as f64, number)?;
                     }
-                    sheet.write_string_with_format(row, next(), snap.file_path(reference), text)?;
                 } else {
                     for _ in 0..2 { sheet.write_string_with_format(row, next(), "未核验", text)?; }
-                    sheet.write_string_with_format(row, next(), "没有直接匹配的保留文件", text)?;
                 }
             } else if let Some(s) = &item.song {
-                sheet.write_string_with_format(row, next(), if item.keep { "—".into() } else { song_notes(s) }, text)?;
+                sheet.write_string_with_format(row, next(), if !verified || own { no_data.into() } else if a == b { "主内容相同".into() } else { song_notes(s) }, text)?;
                 sheet.write_string_with_format(row, next(), format!("{}{}，{:.0} kbps", s.codec, if s.lossless { " 无损" } else { "" }, s.kbps), text)?;
                 sheet.write_number_with_format(row, next(), s.seconds.round() as f64, number)?;
             } else if let Some(s) = &item.setup {
-                sheet.write_string_with_format(row, next(), if item.keep { "—".into() } else { setup_notes(s) }, text)?;
+                sheet.write_string_with_format(row, next(), if !verified || own { no_data.into() } else if a == b { "主内容相同".into() } else { setup_notes(s) }, text)?;
                 sheet.write_string_with_format(row, next(), &s.name, text)?;
                 sheet.write_string_with_format(row, next(), &s.version, text)?;
             } else if similar {
-                let like = item.score.map_or("—".to_string(), |s| format!("{}%", s.floor()));
+                let like = item.score.map_or(no_data.to_string(), |s| format!("{}%", s.floor()));
                 let media = item.media.clone().unwrap_or_default();
                 if clips {
-                    sheet.write_string_with_format(row, next(), item.clip.as_ref().map_or("—".into(), |c| places(&c.parts)), text)?;
-                    sheet.write_number_with_format(row, next(), item.clip.as_ref().map_or(0.0, |c| c.missing.round() as f64), number)?;
+                    sheet.write_string_with_format(row, next(), item.clip.as_ref().map_or(no_data.into(), |c| places(&c.parts)), text)?;
+                    if verified && !own {
+                        sheet.write_number_with_format(row, next(), item.clip.as_ref().map_or(0.0, |c| c.missing as f64), number)?;
+                    } else {
+                        sheet.write_string_with_format(row, next(), no_data, text)?;
+                    }
                 } else {
                     sheet.write_string_with_format(row, next(), like, text)?;
                 }
                 if ai {
-                    sheet.write_string_with_format(row, next(), item.ai.as_ref().map_or("—".into(), changes), text)?;
+                    sheet.write_string_with_format(row, next(), item.ai.as_ref().map_or(no_data.into(), changes), text)?;
                 }
                 sheet.write_string_with_format(row, next(), format!("{} × {}", media.width, media.height), text)?;
                 if media.seconds > 0.0 {
@@ -295,6 +379,11 @@ fn write_groups(
                 } else {
                     sheet.write_string_with_format(row, next(), "", text)?;
                 }
+            }
+            if similar {
+                let path = reference.filter(|_| verified).map(|id| snap.file_path(id))
+                    .unwrap_or_else(|| "未核验，缺少可用的直接匹配保留件".into());
+                sheet.write_string_with_format(row, next(), path, text)?;
             }
             sheet.write_string_with_format(row, next(), note(item), text)?;
             row += 1;
@@ -346,7 +435,8 @@ pub fn write(path: &Path, snap: &Snapshot, view: &View, ticks: &Ticks) -> Result
         let mut lines = vec![
             ("扫描完成时间", time.map_or(String::new(), |t| t.format("%Y-%m-%d %H:%M").to_string())),
             ("扫描的文件夹", snap.roots.join("\n")),
-            ("检查的文件", snap.stats.files.to_string()),
+            ("清单剩余文件", snap.stats.files.to_string()),
+            ("扫描后已从清单移除", snap.stats.removed.to_string()),
             ("重复的组数", view.groups.len().to_string()),
             ("最多能省出", size_text(saving)),
             ("相似图片的组数", view.images.len().to_string()),
@@ -368,7 +458,7 @@ pub fn write(path: &Path, snap: &Snapshot, view: &View, ticks: &Ticks) -> Result
             for (side, stats) in ["A", "B"].iter().zip(&snap.stats.sides) {
                 lines.push((
                     if *side == "A" { "A 里的文件" } else { "B 里的文件" },
-                    format!("发现 {} 个，主内容匹配 {} 个，其中 {} 个含附加数据或附加数据未知。未匹配 {} 个，未核验 {} 个，另有 {} 个目录未能检查",
+                    format!("清单现剩 {} 个，主内容匹配 {} 个，其中 {} 个含附加数据流、扩展属性或无法确认。未匹配 {} 个，未核验 {} 个，另有 {} 个目录未能检查",
                         stats.files, stats.matched, stats.streams, stats.files.saturating_sub(stats.matched + stats.unchecked), stats.unchecked, stats.unknown_dirs),
                 ));
             }
@@ -394,4 +484,21 @@ pub fn write(path: &Path, snap: &Snapshot, view: &View, ticks: &Ticks) -> Result
         }
         other => format!("导出失败：{other}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_export_uses_actual_reference_and_clips_overlapping_intervals() {
+        let parts = [
+            Part { from: 0.0, at: 24.0, seconds: 86.972 },
+            Part { from: 85.0, at: 109.0, seconds: 2.0 },
+        ];
+        let forward = clip_comparison(&parts, false, 100.0, 110.0);
+        let reverse = clip_comparison(&parts, true, 110.0, 100.0);
+        assert_eq!((forward.missing, reverse.missing), (14.0, 24.0));
+        assert_eq!((forward.parts[0].at, reverse.parts[0].at), (24.0, 0.0));
+    }
 }

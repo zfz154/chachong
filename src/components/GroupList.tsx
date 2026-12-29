@@ -27,7 +27,7 @@ const REASONS: Record<Why, string> = {
 };
 
 const BADGES: { flag: number; text: string; hint: string }[] = [
-  { flag: FLAG.stream, text: "附加数据", hint: "含 NTFS 附加数据流或无法确认。删除前须核对附加数据" },
+  { flag: FLAG.stream, text: "附加数据", hint: "含 NTFS 附加数据流、扩展属性或无法确认。删除前须核对附加数据" },
   { flag: FLAG.format, text: "格式不同", hint: "同一内容使用了不同的文件名或格式，请核对能正常打开的版本" },
   { flag: FLAG.maybeSame, text: "可能是同一个文件", hint: "两份在不同的网络盘上，名字也一样，可能只是同一个文件的两条路径，不能删" },
   { flag: FLAG.program, text: "程序文件", hint: "属于某个软件，删掉可能让它打不开，所以没有自动勾选" },
