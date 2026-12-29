@@ -85,6 +85,46 @@ fn png_animation_uses_later_frames_too() {
 }
 
 #[test]
+fn single_apng_keeps_the_unscaled_alpha_channel() {
+    let lab = Lab::new("one-frame");
+    let base = image::RgbImage::from_raw(128, 128, scene(7, 128, 128, 0.0)).unwrap();
+    for alpha in [0, 128, 255] {
+        let mut data = image::DynamicImage::ImageRgb8(base.clone()).into_rgba8();
+        data.put_pixel(3, 5, image::Rgba([255, 255, 255, alpha]));
+        let mut bytes = Vec::new();
+        image::ImageEncoder::write_image(image::codecs::png::PngEncoder::new(&mut bytes),
+            &data, 128, 128, image::ExtendedColorType::Rgba8).unwrap();
+        // IHDR 后加入一帧 128×128、停留 1 秒的动画控制块，含各自的 CRC。
+        let actl = b"\0\0\0\x08acTL\0\0\0\x01\0\0\0\0\xb4\x2d\xe9\xa0";
+        let fctl = b"\0\0\0\x1afcTL\0\0\0\0\0\0\0\x80\0\0\0\x80\0\0\0\0\0\0\0\0\0\x01\0\x01\0\0\xec\xa5\xac\x6a";
+        bytes.splice(33..33, actl.iter().chain(fctl).copied());
+        lab.write(&format!("{alpha}.apng"), &bytes);
+    }
+    let snap = lab.scan(&["."]);
+    assert!(snap.skips.is_empty());
+    let v = view(&snap);
+    assert_eq!(v.images.len(), 1, "{:?}", snap.pairs);
+    let items = &v.images[0].items;
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|i| !i.tick && (i.keep || i.media_warning.as_deref().unwrap().contains("透明度"))));
+}
+
+#[test]
+fn gif_notes_after_the_picture_are_not_ignored() {
+    let lab = Lab::new("gif-notes");
+    let gif = encode(&GUID_ContainerFormatGif).unwrap();
+    assert_eq!(gif.last(), Some(&0x3b));
+    for n in [0, 1] {
+        let mut data = gif.clone();
+        data.splice(data.len()-1..data.len()-1, [0x21, 0xfe, 1, b'A' + n, 0]);
+        lab.write(&format!("{n}.gif"), &data);
+    }
+    let v = view(&lab.scan(&["."]));
+    let item = &v.images[0].items[1];
+    assert!(!item.tick && item.media_warning.as_deref().unwrap().contains("元数据"));
+}
+
+#[test]
 fn transparent_foreground_is_not_a_disposable_white_copy() {
     let lab = Lab::new("transparency");
     let mut data = image::RgbaImage::from_fn(128, 128, |x, y| if x >= 64 {

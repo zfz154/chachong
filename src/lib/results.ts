@@ -171,12 +171,18 @@ export function chooseTicks(before: Result | null, ticks: AllTicks, next: Result
     const groups = groupsOf(next, tab);
     const keep = new Set(edits?.kept?.[tab]);
     const check = new Set(edits?.checked?.[tab]);
-    if (edits && !edits.checked) {
-      // 尚未区分两类勾选时，只推断偏离原建议的选择。
+    if (edits && (!edits.checked || !edits.kept)) {
+      // 旧记录缺映射时按实际勾选恢复，保留另一映射中暂时不显示的手工决定。
       const saved = next.ticks && (tab === "files" ? next.ticks.keys : next.ticks[tab]);
       const previous = same ? groupsOf(before!, tab) : groups;
       const active = same ? ticks[tab] : saved && restoreTicks(groups, saved);
-      if (active) inferEdits(previous, active, keep, check);
+      if (active) {
+        for (const g of previous) for (const i of g.items) {
+          if (active.has(i.key)) keep.delete(i.key);
+          else check.delete(i.key);
+        }
+        inferEdits(previous, active, keep, check);
+      }
     }
     if (keep.size) kept[tab] = keep;
     if (check.size) checked[tab] = check;
@@ -359,7 +365,7 @@ export function songNotes(song: NonNullable<Item["song"]>): Note[] {
   const notes: Note[] = [];
   if (song.track_warning) notes.push({ text: song.track_warning, lost: true });
   if (song.other) notes.push({ text: "录音不同，可能是伴奏、现场或翻唱", lost: true });
-  if (song.only > 0) notes.push({ text: `约 ${duration(song.only)}保留的那份没有`, lost: true });
+  if (song.only > 0) notes.push({ text: `保留文件缺少约 ${duration(song.only)} 的录音`, lost: true });
   if (song.better) notes.push({ text: "音质比保留的好", lost: true });
   if (song.lacks > 0) notes.push({ text: `比保留的少约 ${duration(song.lacks)}`, lost: false });
   return notes.length > 0 ? notes : [{ text: "整首都在保留的那份里", lost: false }];
@@ -394,7 +400,9 @@ export function losing(tab: Tab, groups: Group[], ticks: Ticks, keepers?: Plan["
     return items.filter((i) => !i.keeper?.keep || !i.clip || i.clip.missing > 0 || i.clip.sharper || i.media_warning).length;
   }
   if (tab === "clips") return losingClips(groups, ticks);
-  if (tab === "songs") return losingNoted(groups, ticks, (i) => i.song && songNotes(i.song));
+  if (tab === "ai" && items) return items.filter((i) => !i.ai || i.ai.more !== null).length;
+  if (tab === "songs" && items) return items.filter((i) => !i.song || songNotes(i.song).some((n) => n.lost)).length;
+  if (tab === "songs") return losingNoted(groups, ticks, (i) => i.song && songNotes(i.song), keepers);
   if (tab === "setups" && items) return items.filter((i) => !i.setup || setupNotes(i.setup).some((n) => n.lost)).length;
   if (tab === "setups") return losingNoted(groups, ticks, (i) => i.setup && setupNotes(i.setup), keepers);
   return tab === "ai" ? losingAi(groups, ticks) : 0;
@@ -429,7 +437,7 @@ export function tally(groups: Group[], ticks: Ticks): Tally {
 export type PlannedItem = Item & { keeper?: Item };
 
 /** 只展示后端批准的路径和实际保留对象。警告信息原本是相对默认保留文件的。 */
-export function plannedItems(groups: Group[], keys: Ticks, keepers: Plan["keepers"], checks?: Pick<Plan, "setup_checks" | "clip_warnings">): PlannedItem[] {
+export function plannedItems(groups: Group[], keys: Ticks, keepers: Plan["keepers"], checks?: Pick<Plan, "setup_checks" | "clip_warnings" | "media_checks">, tab?: Tab): PlannedItem[] {
   const items: PlannedItem[] = [];
   for (const group of groups) {
     let byKey: Map<number, Item> | undefined;
@@ -443,6 +451,15 @@ export function plannedItems(groups: Group[], keys: Ticks, keepers: Plan["keeper
       byKey ??= new Map(group.items.map((i) => [i.key, i]));
       const keeper = byKey.get(keeperKey);
       if (!keeper || keys.has(keeperKey)) throw new Error("保留文件和当前结果不一致，请重新确认");
+      const media = checks?.media_checks?.[item.key];
+      if (media) {
+        const { score, ai, song, media_warning } = media;
+        items.push({ ...item, keeper, score, ai: ai ?? undefined, song: song ?? undefined, media_warning: media_warning ?? song?.track_warning });
+        continue;
+      }
+      if (tab === "images" || tab === "videos" || tab === "ai" || tab === "songs") {
+        throw new Error("未能核对和实际保留文件的差异，请重新扫描");
+      }
       const warningOf = (i: Item) => i.media_warning || i.song?.track_warning;
       let warning = item.keep ? warningOf(keeper) : warningOf(item);
       if (!item.keep && !keeper.keep && (warningOf(item) || warningOf(keeper))) {
@@ -455,6 +472,11 @@ export function plannedItems(groups: Group[], keys: Ticks, keepers: Plan["keeper
     }
   }
   return items;
+}
+
+/** 换留后原自动建议可能已失效，实际比出差异的必须交给用户重新勾选。 */
+export function changedDefaults(items: PlannedItem[], checked?: Ticks): PlannedItem[] {
+  return items.filter((i) => i.tick && !checked?.has(i.key) && i.media_warning);
 }
 
 // ---------- 摊平成一行一行，给滚动列表用 ----------

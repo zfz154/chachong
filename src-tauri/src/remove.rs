@@ -51,6 +51,8 @@ pub struct Summary {
     pub places: Vec<Place>,
     /// 选了“移到回收站”，但所在的盘没有回收站，这次不处理的文件数
     pub no_recycle: u64,
+    /// 相同文件中只有受保护位置存在可用副本，须在确认时单独提示。
+    pub guarded_only: u64,
     /// 不能处理的，比如一组全勾上了
     pub blocked: Vec<Problem>,
 }
@@ -66,6 +68,8 @@ pub struct Plan {
     groups: Vec<Vec<u32>>,
     /// 相似项逐份绑定已直接比中的保留文件，执行时不能换成另一份。
     pub(crate) keepers: HashMap<u32, u32>,
+    /// 手选相同文件时唯一可依赖的是受保护位置。禁止确认后再临时改用它。
+    guarded_keepers: HashMap<u32, u32>,
     /// 每个目标各自对应的完整备份。同一主内容的不同文件可能带有不同附加数据。
     backups: HashMap<u32, u32>,
 }
@@ -121,7 +125,8 @@ fn streams_match(v: &FileRec, k: &FileRec) -> bool {
 
 fn guarded(snap: &Snapshot, id: u32) -> bool {
     let record = &snap.files[id as usize];
-    record.attributes != 0 || snap.dirs[record.dir as usize].protect.is_some()
+    let dir = &snap.dirs[record.dir as usize];
+    record.attributes != 0 || dir.attributes != 0 || dir.protect.is_some()
 }
 
 fn exclusions(snap: &Snapshot) -> Vec<String> {
@@ -214,6 +219,7 @@ fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, 
     // 只用当前档位的直接比对关系。正文完全一致的文档共享相同的比对结果，
     // 但各自仍用扫描时自己的完整文件摘要校验。
     let mut keepers = HashMap::new();
+    let mut guarded_keepers = HashMap::new();
     let mut normalized = HashMap::new();
     if let Some(item) = similar.and_then(|gs| gs.first()).and_then(|g| g.items.first()) {
         let sets = if item.text.is_some() { &snap.normalized } else { &snap.pixel_groups };
@@ -245,7 +251,10 @@ fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, 
                 return None;
             }
             "和实际留下的文件没有直接匹配，不能删除"
-        } else if left.any(|k| can_vouch(snap, &volumes, f, k)) {
+        } else if left.clone().any(|k| !guarded(snap, k) && can_vouch(snap, &volumes, f, k)) {
+            return None;
+        } else if let Some(k) = left.find(|&k| guarded(snap, k) && can_vouch(snap, &volumes, f, k)) {
+            guarded_keepers.insert(f, k);
             return None;
         } else if snap.files[f as usize].streams.as_ref().is_some_and(|s| !s.is_empty()) {
             "没有同名同内容的附加数据流，或附加数据无法核实"
@@ -262,6 +271,7 @@ fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, 
     }
 
     summary.files = files.len() as u64;
+    summary.guarded_only = guarded_keepers.len() as u64;
     let mut places: BTreeMap<&str, Place> = BTreeMap::new();
     for &f in &files {
         let volume = &volumes[root_of(snap, f)];
@@ -293,7 +303,7 @@ fn make_plan(snap: &Snapshot, groups: Vec<Vec<u32>>, similar: Option<&[Group]>, 
             }
         }
     }
-    Plan { action, summary, files, group_of, groups, keepers, backups }
+    Plan { action, summary, files, group_of, groups, keepers, guarded_keepers, backups }
 }
 
 // ---------- 记录 ----------
@@ -309,10 +319,14 @@ impl Log {
     pub fn open(path: &Path) -> Log {
         let other = path.with_extension(format!("{}.csv", chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")));
         let mut error = String::new();
-        for path in [path, &other] {
+        for (i, path) in [path, &other].into_iter().enumerate() {
             let open = || -> io::Result<File> {
-                let mut file = fs::OpenOptions::new().create(true).truncate(false).write(true)
+                let mut file = fs::OpenOptions::new().create(true).create_new(i != 0).truncate(false).write(true)
+                    .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0)
                     .share_mode(winfs::SHARE_READ).open(path)?;
+                if !file.metadata()?.is_file() || handle_info(&file)?.links != 1 {
+                    return Err(io::Error::other("记录文件存在其他链接，不能写入"));
+                }
                 if file.metadata()?.len() == 0 {
                     file.write_all("\u{feff}时间,方式,原来的位置,大小（字节）,留下的那份\r\n".as_bytes())?;
                     file.sync_data()?;
@@ -454,9 +468,17 @@ impl Worker<'_> {
         if self.plan.files.contains(&id) && info.links != record.links {
             return Err(Stop::Skip("硬链接数量发生变化，请重新扫描".into()));
         }
-        let before = self.snap.dirs[record.dir as usize].protect;
-        let now = crate::places::protect_parents(&actual, &self.shared);
-        if now.is_some() && now != before {
+        let dir = &self.snap.dirs[record.dir as usize];
+        let (mut kind, mut attrs) = crate::places::protect_parents(&actual, &self.shared);
+        if !same_path(path, &actual) {
+            let (alias, extra) = crate::places::protect_parents(path, &self.shared);
+            kind = crate::places::stronger(kind, alias);
+            attrs |= extra;
+        }
+        if attrs != dir.attributes {
+            return Err(Stop::Skip("上级目录的隐藏或系统属性已改变，请重新扫描".into()));
+        }
+        if kind.is_some() && kind != dir.protect {
             return Err(Stop::Skip("程序、项目或软件数据目录的保护类型已改变，请重新扫描".into()));
         }
         if info.size != expect.size {
@@ -481,22 +503,16 @@ impl Worker<'_> {
         if excluded(self.snap, victim, &omitted) {
             return Err(Stop::Skip("排除范围已变化，请重新扫描".into()));
         }
-        let mut options = if let Some(&chosen) = self.plan.keepers.get(&victim) {
+        let pinned = self.plan.keepers.get(&victim).or_else(|| self.plan.guarded_keepers.get(&victim));
+        let mut options = if let Some(&chosen) = pinned {
             vec![chosen]
         } else {
             self.plan.groups[self.plan.group_of[&victim] as usize]
                 .iter().copied()
-                .filter(|k| !self.plan.files.contains(k) && can_vouch(self.snap, &self.volumes, victim, *k))
+                .filter(|k| !self.plan.files.contains(k) && !guarded(self.snap, *k)
+                    && can_vouch(self.snap, &self.volumes, victim, *k))
                 .collect()
         };
-        // 扫描时有可留下的普通文件，就不能在其失效后悄悄改用缓存、程序数据或隐藏件。
-        if !self.plan.keepers.contains_key(&victim) {
-            let group = &self.plan.groups[self.plan.group_of[&victim] as usize];
-            if group.iter().any(|&k| !self.plan.files.contains(&k) && !guarded(self.snap, k)
-                && (self.snap.mode != Mode::Compare || root_of(self.snap, k) == 0)) {
-                options.retain(|&k| !guarded(self.snap, k));
-            }
-        }
         options.retain(|&k| !excluded(self.snap, k, &omitted));
         if let Some((keeper, held)) = self.verified.take() {
             if options.contains(&keeper) {
@@ -673,9 +689,11 @@ pub fn execute(snap: &Snapshot, plan: &Plan, ctl: &Control, prog: &Progress, log
 
 /// 把处理结果记回快照：删掉的、已经不在的都不再列出
 pub fn apply(snap: &mut Snapshot, outcome: &Outcome) {
+    let mut relinked = HashSet::new();
     for &f in &outcome.gone_files {
         let record = &snap.files[f as usize];
         if record.gone { continue; }
+        if record.links > 1 { relinked.insert(record.phys); }
         let side = root_of(snap, f).min(1);
         snap.stats.files = snap.stats.files.saturating_sub(1);
         snap.stats.bytes = snap.stats.bytes.saturating_sub(snap.file_size(record));
@@ -685,6 +703,20 @@ pub fn apply(snap: &mut Snapshot, outcome: &Outcome) {
     }
     // B 的最后一份消失后，A 的对应项也不再是跨目录匹配。
     if outcome.gone_files.is_empty() { return; }
+    // 回收站可能只是移动了目录项。核实同一磁盘文件的实际链接数，不直接减一。
+    if !relinked.is_empty() {
+        for id in 0..snap.files.len() {
+            let f = &snap.files[id];
+            if f.gone || !relinked.contains(&f.phys) || f.identity.is_none() { continue; }
+            let path = snap.file_path(id as u32);
+            let Ok(file) = winfs::open_for_scan(&path) else { continue };
+            if let Ok(info) = handle_info(&file) {
+                if info.identity == f.identity && info.links > 0 && info.links < f.links {
+                    snap.files[id].links = info.links;
+                }
+            }
+        }
+    }
     for (index, s) in snap.stats.sides.iter_mut().enumerate() {
         s.matched = 0;
         s.streams = 0;

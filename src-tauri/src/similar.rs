@@ -199,12 +199,13 @@ pub(crate) fn local_change(a: &Detail, b: &Detail) -> bool {
     false
 }
 
-/// 已通过缩略图比对的异尺寸版本，按较小一份的原尺寸补查笔画。
-/// 缩放、重编码可能移动边缘。只统计超出对方附近明暗范围、又集中在一小块的变化。
-pub(crate) fn resized_change(a: &[u8], b: &[u8], width: usize, height: usize, required: u8) -> bool {
+/// 在较小一份的原尺寸上逐通道核对。色度更容易受压缩和色度抽样影响，容差高于亮度。
+/// 只统计超出对方邻域范围、又集中在一小块的变化。
+pub(crate) fn resized_change(a: &[u8], b: &[u8], width: usize, height: usize, required: u8, chroma: bool) -> bool {
+    let threshold = if chroma { 48 } else { 24 };
     let mut blocks = vec![0u8; width.div_ceil(16) * height.div_ceil(16)];
     for (i, (&p, &q)) in a.iter().zip(b).enumerate() {
-        if p.abs_diff(q) < 24 { continue; }
+        if p.abs_diff(q) < threshold { continue; }
         let (x, y) = (i % width, i / width);
         let excess = |v: u8, other: &[u8]| {
             let (mut lo, mut hi) = (255, 0);
@@ -214,7 +215,7 @@ pub(crate) fn resized_change(a: &[u8], b: &[u8], width: usize, height: usize, re
                     lo = lo.min(c);
                     hi = hi.max(c);
                 }
-                if v.abs_diff(v.clamp(lo, hi)) < 24 { return false; }
+                if v.abs_diff(v.clamp(lo, hi)) < threshold { return false; }
             }
             true
         };

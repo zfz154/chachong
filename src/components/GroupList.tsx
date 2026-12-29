@@ -28,6 +28,7 @@ const REASONS: Record<Why, string> = {
 
 const BADGES: { flag: number; text: string; hint: string }[] = [
   { flag: FLAG.attributes, text: "只读、隐藏或系统", hint: "只读、隐藏或系统文件，不自动勾选" },
+  { flag: FLAG.dirAttributes, text: "隐藏或系统目录", hint: "所在目录、上级目录或联接入口有隐藏或系统属性，不自动勾选" },
   { flag: FLAG.stream, text: "附加数据", hint: "含 NTFS 附加数据流、扩展属性或无法确认。删除前须核对附加数据" },
   { flag: FLAG.format, text: "格式不同", hint: "同一内容使用了不同的文件名或格式，请核对能正常打开的版本" },
   { flag: FLAG.maybeSame, text: "可能是同一个文件", hint: "两份在不同的网络盘上，名字也一样，可能只是同一个文件的两条路径，不能删" },
@@ -261,7 +262,7 @@ function Head({ group, ticks, compare, onKeepAll }: { group: Group; ticks: Ticks
           {group.scope ? "当前列出的都留" : "这组都留"}
         </button>
       )}
-      {!compare && !group.scope && group.saving > 0 && <span className="saving nowrap">最多省 {size(group.saving)}</span>}
+      {!compare && !group.scope && group.saving > 0 && <span className="saving nowrap">理论可省 {size(group.saving)}</span>}
     </div>
   );
 }

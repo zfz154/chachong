@@ -206,8 +206,7 @@ fn look_at_video(c: &Candidate, ctl: &Control) -> Result<(Look, Vec<Detail>, Han
         file = winfs::open_for_scan(&c.path)?;
     }
     let hash = hash_whole(&mut file, c.size, ctl, &|_| ())?;
-    let mut media = video::probe(&c.path, c.size, ctl)?;
-    video::check_tracks(&c.path, &mut media, ctl)?;
+    let media = video::probe(&c.path, c.size, ctl)?;
     let details = moments(&c.path, media.seconds, ctl)?;
     unchanged(&info, &handle_info(&file)?)?;
     let look = Look {
@@ -292,11 +291,17 @@ fn resized_image_change(paths: [&str; 2], a: &Media, b: &Media) -> Option<bool> 
     let read = |path: &str| {
         let image = picture::load(path, edge).ok()?;
         if (image.width, image.height) != (w, h) { return None; }
-        Some(image.pixels.chunks_exact(4).map(|p|
-            ((299 * p[0] as u32 + 587 * p[1] as u32 + 114 * p[2] as u32 + 500) / 1000) as u8
-        ).collect::<Vec<_>>())
+        let mut planes = [(); 3].map(|_| Vec::with_capacity((w * h) as usize));
+        for p in image.pixels.chunks_exact(4) {
+            let y = (299 * p[0] as i32 + 587 * p[1] as i32 + 114 * p[2] as i32 + 500) / 1000;
+            planes[0].push(y as u8);
+            planes[1].push((128 + (p[0] as i32 - y) / 2) as u8);
+            planes[2].push((128 + (p[2] as i32 - y) / 2) as u8);
+        }
+        Some(planes)
     };
-    Some(similar::resized_change(&read(paths[0])?, &read(paths[1])?, w as usize, h as usize, 8))
+    let (left, right) = (read(paths[0])?, read(paths[1])?);
+    Some((0..3).any(|i| similar::resized_change(&left[i], &right[i], w as usize, h as usize, 8, i != 0)))
 }
 
 pub(crate) fn look(kind: Kind, list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &Control, prog: &Progress) -> Result<Found, Cancelled> {

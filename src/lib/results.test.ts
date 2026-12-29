@@ -29,6 +29,60 @@ test("恢复筛选内默认时保住最后一份，切换模式和重启不反�
   assert.deepEqual([...r.resetVisible(restored, "files", [g]).files], [2]);
 });
 
+test("缺少任一手工映射时按已存勾选恢复，不反转再写回", () => {
+  const src = snapshot({ groups: [group([item(0, false), item(1, true)])] });
+  const base = { ...r.toSave(src.finished, r.NO_TICKS), keys: [0] };
+  for (const edits of [
+    { kept: undefined, checked: undefined },
+    { kept: { files: [1] }, checked: undefined },
+    { kept: undefined, checked: { files: [0] } },
+  ]) {
+    const restored = r.chooseTicks(null, r.NO_TICKS, { ...src, ticks: { ...base, ...edits } });
+    const saved = r.toSave(src.finished, restored);
+    assert.deepEqual(saved.keys, [0]);
+    assert.deepEqual(saved.checked, { files: [0] });
+    assert.deepEqual(saved.kept, { files: [1] });
+  }
+  const fresh = r.chooseTicks(null, r.NO_TICKS, { ...src, ticks: { ...base, checked: {}, kept: {} } });
+  assert.deepEqual([...fresh.files], [1], "明确的空映射采用当前建议");
+});
+
+test("换留后按实际两份核对，只撤销新出现差异的自动选择", () => {
+  const g = group([item(1, false), item(2, true), item(3, true)]);
+  const keys = new Set([1, 2]), keepers = { 1: 3, 2: 3 };
+  const checked = { score: 99, media_warning: null, ai: null, song: null };
+  const checks = { setup_checks: {}, clip_warnings: {}, media_checks: { 1: checked, 2: { ...checked, media_warning: "请核对局部标记" } } };
+  for (const tab of ["images", "videos"] as const) {
+    const items = r.plannedItems([g], keys, keepers, checks, tab);
+    assert.deepEqual(r.changedDefaults(items, new Set([1])).map((i) => i.key), [2]);
+    assert.equal(items[1].media_warning, "请核对局部标记");
+    assert.deepEqual(r.changedDefaults(items, keys), []);
+    assert.throws(() => r.plannedItems([g], keys, keepers, { ...checks, media_checks: {} }, tab), /实际保留文件/);
+  }
+});
+
+test("AI 和音乐确认按配对方向显示覆盖、缺失、音质、音轨", () => {
+  const full = { mirrored: false, turned: false, part: null, more: null };
+  const song = { seconds: 52, kbps: 900, codec: "flac", lossless: true, only: 0, lacks: 0, better: false, other: false };
+  const g = group([item(1, false), { ...item(2, false), keep: false, ai: full, song }, { ...item(3, false), keep: false }]);
+  const keys = new Set([2]), keepers = { 2: 3 };
+  const checks = (ai: Item["ai"] | null, music: Item["song"] | null) => ({
+    setup_checks: {}, clip_warnings: {}, media_checks: { 2: { score: 99, media_warning: null, ai, song: music } },
+  });
+  for (const more of [49, null]) {
+    const items = r.plannedItems([g], keys, keepers, checks({ ...full, more }, null), "ai");
+    assert.equal(r.losing("ai", [g], keys, keepers, items), more ? 1 : 0);
+    if (more) assert.match(r.aiNotes(items[0].ai!)[0].text, /49%/);
+  }
+  for (const extra of [{ only: 26 }, { better: true }, { track_warning: "音轨不同" }, { other: true }, { lacks: 26 }]) {
+    const items = r.plannedItems([g], keys, keepers, checks(null, { ...song, ...extra }), "songs");
+    assert.equal(r.losing("songs", [g], keys, keepers, items), extra.lacks ? 0 : 1);
+    if (extra.only) assert.match(r.songNotes(items[0].song!)[0].text, /26/);
+  }
+  assert.equal(g.items[1].ai?.more, null);
+  assert.equal(g.items[1].song?.only, 0);
+});
+
 test("界面路径匹配不折叠可以共存于 NTFS 的 Unicode 名称", () => {
   for (const [a, b] of [["K", "K"], ["Å", "Å"], ["İ", "i\u0307"]]) {
     assert.ok(!samePath("D:\\" + a, "D:\\" + b));

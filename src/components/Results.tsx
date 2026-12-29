@@ -123,7 +123,7 @@ function Summary({ result, tab }: { result: Result; tab: Tab }) {
             扫描时{tab === "clips" || tab === "songs" ? "听" : tab === "ai" ? "用 AI 看" : "比"}了 <b>{count(s[tab] ?? 0)}</b> 个{tab === "clips" ? "视频" : WHAT[tab]}的{SENSE[tab]}，现在
             {groups.length > 0 ? (
               <>
-                有 <b>{count(groups.length)}</b> 组{tab === "docs" ? "有很多相同的文字" : tab === "clips" ? "是长视频和它的片段" : tab === "songs" ? "是同一首歌" : tab === "setups" ? "是同一个软件" : "看着像"}，最多能省 <b>{size(saving)}</b>
+                有 <b>{count(groups.length)}</b> 组{tab === "docs" ? "有很多相同的文字" : tab === "clips" ? "是长视频和它的片段" : tab === "songs" ? "是同一首歌" : tab === "setups" ? "是同一个软件" : "看着像"}，理论可省 <b>{size(saving)}</b>
               </>
             ) : (
               `没有${LIKE[tab]}${tab === "clips" ? "片段" : ""}`
@@ -139,7 +139,7 @@ function Summary({ result, tab }: { result: Result; tab: Tab }) {
           )}
           {tab === "songs" && (
             <p className="callout">
-              以第一条音轨识别录音，请另行核对多音轨文件。变过速的和不到 20 秒的找不到。这里都不自动勾选。
+              先听第一条音轨，无法识别时补听默认音轨。其他音轨请另行核对。变过速的和不到 20 秒的找不到。这里都不自动勾选。
             </p>
           )}
           {tab === "setups" && (
@@ -154,13 +154,16 @@ function Summary({ result, tab }: { result: Result; tab: Tab }) {
           )}
           {groups.length > 0 && tab === "images" && <p className="callout">相似度不能证明文字或金额一致。请放大核对截图、签章和标记，多帧或多页图片可以逐页查看。</p>}
           {groups.length > 0 && tab === "videos" && <p className="callout">相似度依据抽样画面。请核对未比较的时段、视频轨、音轨、字幕和附件。</p>}
+          {groups.length > 0 && (tab === "images" || tab === "videos" || tab === "ai" || tab === "songs") && (
+            <p className="muted">列表按默认保留文件显示差异。确认时会按实际保留文件重新核对。</p>
+          )}
         </>
       ) : result.mode === "find" ? (
         <p>
           {s.removed > 0 ? "清单现剩" : "扫描时查了"} <b>{count(s.files)}</b> 个文件（{size(s.bytes)}），现在
           {groups.length > 0 ? (
             <>
-              有 <b>{count(groups.length)}</b> 组重复，最多能省 <b>{size(saving)}</b>
+              有 <b>{count(groups.length)}</b> 组重复，理论可省 <b>{size(saving)}</b>
             </>
           ) : (
             s.removed > 0 ? "清单中已没有重复组" : "没有查到重复的文件"
@@ -189,6 +192,9 @@ function Summary({ result, tab }: { result: Result; tab: Tab }) {
         </>
       )}
       {tab === "files" && <p className="muted">{when}{s.removed > 0 && `，已从清单移除 ${count(s.removed)} 份。剩余数量按本次处理结果更新，磁盘后续变化请重扫。`}</p>}
+      {(tab === "docs" || tab === "files") && s.excluded_docs > 0 && (
+        <p className="callout">另有 {count(s.excluded_docs)} 份文档位于受保护的项目或软件目录，未参加正文比对。</p>
+      )}
       {tab !== "files" && s.limited && <p className="callout">部分相似候选未逐一核对，可缩小范围重扫。</p>}
       {related > 0 && <p className="muted">另有 {count(related)} 个直接匹配，只供查看，不参与本组删除。</p>}
     </div>

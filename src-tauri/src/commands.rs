@@ -21,7 +21,8 @@ use crate::view::{build, clip_warning, setup_facts, Prefs, SetupFacts, View};
 use crate::video::{self, VideoFail};
 use crate::difference::{self, Difference};
 use crate::words::TextFail;
-use crate::{export, picture, texts, winfs};
+use crate::export::{self, MediaCheck, MediaList};
+use crate::{picture, texts, winfs};
 
 /// 一次最多给界面看这么多条，全部内容在导出的表格里
 const SHOWN_SKIPS: usize = 2000;
@@ -298,7 +299,7 @@ pub fn start_scan(handle: AppHandle, app: State<App>) -> Result<(), String> {
             // 程序数据目录是内部排除项，界面校验的是用户当时选中的目录。
             snapshot.exclude.pop();
             let seconds = snapshot.stats.seconds;
-            match app.set_snapshot(snapshot) {
+            match app.store.preserve_bad_ticks(snapshot.mode).and_then(|()| app.set_snapshot(snapshot)) {
                 Ok(()) => Finished::Scanned { seconds },
                 Err(message) => Finished::ScanFailed { message },
             }
@@ -379,7 +380,9 @@ pub struct ResultView {
 #[tauri::command(async)]
 pub fn get_result(app: State<App>) -> Result<Option<ResultView>, String> {
     let Some((id, snapshot, prefs)) = app.selection() else { return Ok(None) };
-    let ticks = app.store.ticks(snapshot.mode, snapshot.finished)?;
+    let ticks = app.store.ticks(snapshot.mode, snapshot.finished).inspect_err(|_| {
+        *lock(&app.plan) = None;
+    })?;
     let view = build(&snapshot, &prefs);
     Ok(Some(ResultView {
         id,
@@ -497,34 +500,52 @@ pub struct PlanView {
     keys: Vec<u32>,
     last_copies: Vec<u32>,
     keepers: HashMap<u32, u32>,
-    setup_checks: HashMap<u32, SetupFacts>,
-    clip_warnings: HashMap<u32, String>,
+    #[serde(flatten)]
+    checks: PlanChecks,
     /// 不能处理的总数，清单只给前面一部分
     blocked_count: u64,
     summary: Summary,
 }
 
+#[derive(Default, Serialize)]
+struct PlanChecks {
+    setup_checks: HashMap<u32, SetupFacts>,
+    clip_warnings: HashMap<u32, String>,
+    media_checks: HashMap<u32, MediaCheck>,
+}
+
 /// 方案可能因附加流等条件改用其他保留件。确认时只展示与实际保留件的比较。
-fn plan_checks(snapshot: &Snapshot, category: Category, plan: &Plan) -> (HashMap<u32, SetupFacts>, HashMap<u32, String>) {
-    let mut setup_checks = HashMap::new();
-    let mut clip_warnings = HashMap::new();
+fn plan_checks(snapshot: &Snapshot, category: Category, plan: &Plan) -> PlanChecks {
+    let mut checks = PlanChecks::default();
+    if plan.keepers.is_empty() { return checks; }
+    let media = match category {
+        Category::Images => Some(MediaList::Images),
+        Category::Videos => Some(MediaList::Videos),
+        Category::Ai => Some(MediaList::Ai),
+        Category::Songs => Some(MediaList::Songs),
+        _ => None,
+    };
+    if let Some(list) = media {
+        checks.media_checks = export::media_checks(snapshot, list, plan);
+        return checks;
+    }
     let content = |key: u32| snapshot.files[key as usize].content as usize;
     for (&victim, &keeper) in &plan.keepers {
         let (a, b) = (content(victim), content(keeper));
         let (current, kept) = (&snapshot.contents[a], &snapshot.contents[b]);
         if category == Category::Setups {
             if let Some((s, k)) = current.setup.as_ref().zip(kept.setup.as_ref()) {
-                setup_checks.insert(victim, setup_facts(s, k, a == b));
+                checks.setup_checks.insert(victim, setup_facts(s, k, a == b));
             }
         } else if category == Category::Clips {
             let warning = match current.media.as_ref().zip(kept.media.as_ref()) {
                 Some((m, k)) => clip_warning(m, k),
                 None => Some("未核对音轨和字幕，请检查两份原件".into()),
             };
-            if let Some(warning) = warning { clip_warnings.insert(victim, warning); }
+            if let Some(warning) = warning { checks.clip_warnings.insert(victim, warning); }
         }
     }
-    (setup_checks, clip_warnings)
+    checks
 }
 
 /// 只算清楚会动哪些、有什么问题，不动任何文件。界面拿它给用户确认
@@ -552,9 +573,9 @@ pub fn plan_remove(app: State<App>, category: Category, keys: Vec<u32>, action: 
     let keys = plan.keys();
     let last_copies = plan.last_copies(&snapshot);
     let keepers = plan.keepers.clone();
-    let (setup_checks, clip_warnings) = plan_checks(&snapshot, category, &plan);
+    let checks = plan_checks(&snapshot, category, &plan);
     *lock(&app.plan) = Some((token, result_id, snapshot, plan));
-    Ok(PlanView { token, keys, last_copies, keepers, setup_checks, clip_warnings, blocked_count, summary })
+    Ok(PlanView { token, keys, last_copies, keepers, checks, blocked_count, summary })
 }
 
 /// 执行用户刚刚确认过的那份方案；方案只能用一次
@@ -606,6 +627,62 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
+    fn confirm_compares_media_to_the_bound_keeper_in_both_directions() {
+        use crate::model::{Alike, Pair, Song, Twin};
+        let dir = std::env::temp_dir().join(format!("chachong-media-checks-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for n in 0..3 {
+            for suffix in ["first", "backup"] {
+                let path = dir.join(format!("{n}-{suffix}.dat"));
+                fs::write(&path, [n as u8; 32]).unwrap();
+                if n != 0 { fs::write(format!("{}:mark", path.display()), "mark").unwrap(); }
+            }
+        }
+        let request = Request {
+            mode: Mode::Find, roots: vec![dir.to_string_lossy().into_owned()], exclude: vec![],
+            images: false, videos: false, docs: false, clips: false, songs: false, ai: false, setups: false,
+        };
+        let cache = Cache::open(Path::new(":memory:")).unwrap();
+        let mut snap = scan::scan(&request, &cache, &Control::default(), &Progress::default()).unwrap();
+        let view = build(&snap, &Prefs::default());
+        let mut group = view.groups[0].clone();
+        group.items = view.groups.iter().flat_map(|g| &g.items).filter(|i| i.name.ends_with("first.dat")).cloned().collect();
+        group.items.sort_by_key(|i| i.name.clone());
+        let (full, crop) = (group.items[1].key, group.items[2].key);
+        let (a, b) = (snap.files[full as usize].content, snap.files[crop as usize].content);
+        for x in &group.items {
+            for y in &group.items {
+                group.direct.insert((snap.files[x.key as usize].content, snap.files[y.key as usize].content));
+            }
+        }
+        for (id, seconds) in [(a, 52.0), (b, 26.0)] {
+            let content = &mut snap.contents[id as usize];
+            content.media = Some(Media { width: 480, height: 360, ..Default::default() });
+            content.song = Some(Song { seconds, tracks: 1, ..Default::default() });
+        }
+        snap.pairs.push(Pair { a, b, score: 99.0, differing_frames: 0, missing: None });
+        snap.ai.push(Alike { a, b, score: 99.0, first_inside: false,
+            place: crate::fit::Place { w: 0.7, h: 0.7, x: 0.1, y: 0.2, turns: 2, mirrored: true } });
+        snap.songs.push(Twin { a, b, score: 100.0, share: 100.0, gone: (26.0, 0.0) });
+        for action in [Action::Recycle, Action::Delete] {
+            for (victim, keeper) in [(full, crop), (crop, full)] {
+                let plan = remove::plan_similar(&snap, std::slice::from_ref(&group), &[victim], action);
+                assert_eq!(plan.keepers[&victim], keeper);
+                let image = plan_checks(&snap, Category::Images, &plan);
+                assert!(image.media_checks[&victim].media_warning.as_ref().unwrap().contains("局部标记"));
+                let ai = plan_checks(&snap, Category::Ai, &plan).media_checks[&victim].ai.unwrap();
+                assert!(ai.turned && ai.mirrored);
+                assert_eq!(ai.more.map(f32::round), (victim == full).then_some(49.0));
+                assert_eq!(ai.part.map(f32::round), (victim == crop).then_some(49.0));
+                let songs = plan_checks(&snap, Category::Songs, &plan);
+                let song = songs.media_checks[&victim].song.as_ref().unwrap();
+                assert_eq!((song.only, song.lacks), if victim == full { (26.0, 0.0) } else { (0.0, 26.0) });
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn setup_warning_uses_the_keeper_with_the_matching_stream() {
         use std::io::Write;
         // 系统临时文件夹通常位于 AppData，扫描器按规则不在其中识别安装包。
@@ -630,8 +707,8 @@ mod tests {
         assert_eq!(mid.setup.as_ref().unwrap().age, crate::view::Age::Older);
         let plan = remove::plan_similar(&snap, &groups, &[mid.key], Action::Delete);
         assert!(snap.file_path(plan.keepers[&mid.key]).ends_with("1.1.apk"));
-        let (checks, _) = plan_checks(&snap, Category::Setups, &plan);
-        assert_eq!(checks[&mid.key].age, crate::view::Age::Newer);
+        let checks = plan_checks(&snap, Category::Setups, &plan);
+        assert_eq!(checks.setup_checks[&mid.key].age, crate::view::Age::Newer);
         fs::remove_dir_all(dir).unwrap();
     }
 

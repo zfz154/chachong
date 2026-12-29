@@ -108,6 +108,26 @@ fn delete(snap: &mut Snapshot, v: &View, keys: &[u32]) -> Outcome {
 }
 
 #[test]
+fn an_only_audio_track_can_have_a_silent_or_audible_tail() {
+    for (tail, signal) in [("anullsrc=r=8000:cl=mono:d=7", false), ("sine=f=980:r=8000:d=7", true)] {
+        let lab = Lab::new("sound-tail");
+        film(&lab, "original.mp4", 120, 23, Some(121));
+        ffmpeg(&["-ss", "4", "-t", "12", "-i", &lab.path("original.mp4"), "-f", "lavfi", "-i", tail,
+            "-filter_complex_threads", "1", "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1[s]",
+            "-map", "0:v", "-map", "[s]", "-c:v", "ffv1", "-c:a", "pcm_s16le", "-threads", "1", &lab.path("part.mkv")]);
+        let snap = lab.scan(&["."]);
+        let v = view(&snap);
+        let part = item(&v, "part.mkv");
+        let m = part.media.as_ref().unwrap();
+        assert!(snap.skips.is_empty() && !part.tick);
+        assert!((m.seconds - 12.).abs() < 0.1 && (m.audio_seconds.unwrap() - 19.).abs() < 0.1);
+        assert!(part.clip.as_ref().unwrap().parts.iter().map(|p| p.seconds).sum::<f32>() <= 12.01);
+        assert_eq!(m.tail_signal, Some(signal));
+        assert!(part.media_warning.as_ref().unwrap().contains(if signal { "含声音信号" } else { "静音" }));
+    }
+}
+
+#[test]
 fn extra_audio_and_subtitle_tails_do_not_extend_the_picture() {
     let lab = Lab::new("extra-tracks");
     film(&lab, "original.mp4", 120, 23, Some(121));

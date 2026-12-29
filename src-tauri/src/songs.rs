@@ -86,16 +86,20 @@ fn listen(c: &Candidate, ctl: &Control) -> Result<(Note, HandleInfo), Fail> {
     let sampled = false;
     let hash = hash_whole(&mut file, c.size, ctl, &|_| ())?;
     let mut song = video::probe_song(&c.path, c.size, ctl)?;
-    let (mut listener, mut bytes) = (Listener::default(), 0u64);
-    song.side_signal = video::sound(&c.path, ctl, &mut |some| {
-        bytes += some.len() as u64;
-        listener.feed(some);
-    })?;
-    // 文件里写的时长常常不准，以真正放出来的为准
-    song.seconds = bytes as f32 / 2.0 / RATE as f32;
-    let (mut marks, mut waves) = listener.finish_both();
-    if song.seconds < SHORTEST {
-        (marks, waves) = Default::default();
+    let mut marks;
+    let mut waves;
+    loop {
+        let (mut listener, mut bytes) = (Listener::default(), 0u64);
+        song.side_signal = video::sound(&c.path, song.track, ctl, &mut |some| {
+            bytes += some.len() as u64;
+            listener.feed(some);
+        })?;
+        // 文件里写的时长常常不准，以真正放出来的为准。
+        song.seconds = bytes as f32 / 2.0 / RATE as f32;
+        (marks, waves) = if song.seconds >= SHORTEST { listener.finish_both() } else { Default::default() };
+        // 首轨静音或过短时补听声明的默认轨。记号、起伏、时长、编码和左右声道都必须来自同一轨。
+        let Some(track) = song.default_track.filter(|&n| n != song.track && marks.is_empty()) else { break };
+        song = video::probe_song_track(&c.path, c.size, track, ctl)?;
     }
     // 歌比视频多得多，记号少留一些也够用
     marks.retain(|m| m.kind.wrapping_mul(0x85EB_CA6B).rotate_left(13) % 3 == 0);

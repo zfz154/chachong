@@ -7,7 +7,7 @@ use crate::winfs::{join, Reason};
 /// 没有上级文件夹（扫描的起点）
 pub const NO_PARENT: u32 = u32::MAX;
 /// 快照格式版本，结构有不兼容的改动时加一
-pub const SNAPSHOT_VERSION: u32 = 7;
+pub const SNAPSHOT_VERSION: u32 = 8;
 
 pub type Hash = [u8; 32];
 
@@ -39,6 +39,9 @@ pub struct DirRec {
     pub name: String,
     pub root: u16,
     pub protect: Option<Protect>,
+    /// 所在目录及其上级、联接入口和真实位置的隐藏与系统属性。
+    #[serde(default)]
+    pub attributes: u32,
     /// 下载、桌面这类公共位置里散放着程序文件：只保护程序文件本身
     pub loose_program: bool,
 }
@@ -146,6 +149,12 @@ pub struct Media {
     pub subtitles: Vec<String>,
     #[serde(default)]
     pub track_hashes: Vec<String>,
+    #[serde(default)]
+    pub playback: Option<Hash>,
+    #[serde(default)]
+    pub audio_seconds: Option<f32>,
+    #[serde(default)]
+    pub tail_signal: Option<bool>,
 }
 
 /// 两份内容有多像，0 到 100
@@ -191,7 +200,12 @@ pub struct Song {
     pub lossless: bool,
     #[serde(default)]
     pub tracks: u32,
-    /// 首轨的左右差分信号。单声道和左右声道相同的文件不含此项。
+    /// 实际分析的音轨，从 0 起。
+    #[serde(default)]
+    pub track: u32,
+    #[serde(default)]
+    pub default_track: Option<u32>,
+    /// 实际分析轨的左右差分信号。单声道和左右声道相同的文件不含此项。
     #[serde(default)]
     pub side_signal: Option<Hash>,
 }
@@ -278,6 +292,8 @@ pub struct Stats {
     /// 比过文字的文档
     #[serde(default)]
     pub docs: Option<u64>,
+    #[serde(default)]
+    pub excluded_docs: u64,
     /// 找片段时听过声音的视频，和其中没有声音、没法找的
     #[serde(default)]
     pub clips: Option<u64>,

@@ -1,6 +1,7 @@
 //! 哪些文件夹不扫，哪些扫了但不自动勾选。
 
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
@@ -223,46 +224,70 @@ impl SharedPlaces {
     }
 }
 
-/// 起点上面的各级文件夹如果是程序或项目，起点里的内容同样受保护
-pub fn protect_from_above(root: &str, shared: &SharedPlaces) -> Option<Protect> {
-    if let Some(found) = root.rsplit('\\').next().and_then(protect_by_name) {
-        return Some(found);
-    }
-    protect_parents(root, shared)
+/// 只读目录通常只是 Windows 的自定义文件夹标志，只继承隐藏和系统属性。
+pub const DIRECTORY_ATTRIBUTES: u32 = 0x2 | 0x4;
+
+/// 扫描和删除复核都汇总全部标记，不能由目录枚举顺序决定保护类型。
+pub fn stronger(a: Option<Protect>, b: Option<Protect>) -> Option<Protect> {
+    let rank = |p: &Protect| match p {
+        Protect::AppData => 4, Protect::Project => 3, Protect::Program => 2, Protect::Portable => 1,
+    };
+    a.into_iter().chain(b).max_by_key(rank)
 }
 
-/// 文件本身不参与识别，复核它所在的目录及其上级。
-pub fn protect_parents(path: &str, shared: &SharedPlaces) -> Option<Protect> {
-    let mut at = path.to_string();
-    let mut detected = None;
-    while let Some(cut) = at.trim_end_matches('\\').rfind('\\') {
-        at.truncate(cut);
-        if at.ends_with(':') {
-            at.push('\\');
-        }
-        if is_drive_root(&at) {
-            return detected;
-        }
-        if let Some(found) = at.rsplit('\\').next().and_then(protect_by_name) {
-            return Some(found);
-        }
-        if shared.contains(&at) {
-            continue;
-        }
-        let Ok(entries) = fs::read_dir(verbatim(&at)) else { continue };
-        let mut portable = Portable::default();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_program_part(&name) {
-                return Some(Protect::Program);
-            }
-            if portable.observe(&name) { detected = Some(Protect::Portable); }
-            if is_project_marker(&name) {
-                return Some(Protect::Project);
-            }
+#[derive(Default)]
+pub struct Markers {
+    project: bool,
+    pub program: bool,
+    portable: Portable,
+}
+
+impl Markers {
+    pub fn observe(&mut self, name: &str, file: bool) {
+        self.project |= is_project_marker(name);
+        if file {
+            self.program |= is_program_part(name);
+            self.portable.observe(name);
         }
     }
-    detected
+
+    pub fn protection(&self) -> Option<Protect> {
+        if self.project { Some(Protect::Project) }
+        else if self.program { Some(Protect::Program) }
+        else if self.portable.exe && self.portable.data { Some(Protect::Portable) }
+        else { None }
+    }
+}
+
+/// 起点自身的名称和属性及上级目录。起点内的标记由清点文件时收集。
+pub fn protect_from_above(root: &str, shared: &SharedPlaces) -> (Option<Protect>, u32) {
+    if is_drive_root(root) { return (None, 0); }
+    let (kind, attrs) = protect_parents(root, shared);
+    let own = fs::symlink_metadata(verbatim(root)).map_or(0, |m| m.file_attributes() & DIRECTORY_ATTRIBUTES);
+    (stronger(kind, root.rsplit('\\').next().and_then(protect_by_name)), attrs | own)
+}
+
+pub fn protect_parents(path: &str, shared: &SharedPlaces) -> (Option<Protect>, u32) {
+    let mut at = path;
+    let (mut kind, mut attrs) = (None, 0);
+    while let Some((parent, _)) = at.rsplit_once('\\') {
+        if is_drive_root(parent) { break; }
+        at = parent;
+        kind = stronger(kind, at.rsplit('\\').next().and_then(protect_by_name));
+        if let Ok(meta) = fs::symlink_metadata(verbatim(at)) {
+            attrs |= meta.file_attributes() & DIRECTORY_ATTRIBUTES;
+        }
+        if shared.contains(at) { continue; }
+        let Ok(entries) = fs::read_dir(verbatim(at)) else { continue };
+        let mut markers = Markers::default();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            markers.observe(name, entry.file_type().is_ok_and(|t| t.is_file()));
+        }
+        kind = stronger(kind, markers.protection());
+    }
+    (kind, attrs)
 }
 
 /// 自己存数据的文件夹不扫（里面的数据库一直在变）

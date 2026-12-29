@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { FLAG, stopJob, type Action, type Finished, type Plan, type Problem, type Result, type Status, type Tab } from "../lib/api.ts";
 import { count, duration, fullPath, size } from "../lib/format.ts";
-import { setupNotes, type PlannedItem } from "../lib/results.ts";
+import { aiNotes, setupNotes, songNotes, type PlannedItem } from "../lib/results.ts";
 import { Bar, fraction, useRemaining } from "./ScanPanel.tsx";
 import { Dialog } from "./ui.tsx";
 
@@ -24,17 +24,17 @@ function Problems({ list, total }: { list: Problem[]; total: number }) {
   );
 }
 
-function PlannedPath({ path, keep = false }: { path: string; keep?: boolean }) {
+function PlannedPath({ path, keep = false, cancelled = false }: { path: string; keep?: boolean; cancelled?: boolean }) {
   const spaces = path.match(/ {2,}/g);
   return (
     <>
-      <span className="where"><b className={keep ? "own" : undefined}>{keep ? "保留 " : "处理 "}</b>{path}</span>
+      <span className="where"><b className={keep ? "own" : undefined}>{keep ? "保留 " : cancelled ? "已取消勾选 " : "处理 "}</b>{path}</span>
       {spaces && <span className="own some">路径中有连续空格（{spaces.map((s) => s.length + " 个").join("、")}）</span>}
     </>
   );
 }
 
-function PlannedFiles({ items, dirs, lastCopies }: { items: PlannedItem[]; dirs: string[]; lastCopies: number[] }) {
+function PlannedFiles({ items, dirs, lastCopies, cancelled = false }: { items: PlannedItem[]; dirs: string[]; lastCopies: number[]; cancelled?: boolean }) {
   const last = new Set(lastCopies);
   const [start, setStart] = useState(0);
   const perPage = 50;
@@ -45,15 +45,19 @@ function PlannedFiles({ items, dirs, lastCopies }: { items: PlannedItem[]; dirs:
       {last.size > 0 && (
         <p className="callout bad">下方标出的 {count(last.size)} 份文件，扫描范围内未核实到主内容及所需附加数据均一致的保留副本。请核对原件及备份。</p>
       )}
-      {warnings > 0 && <p className="callout bad">有 {count(warnings)} 个文件存在媒体差异或未核对的内容，请查看清单中的提示。</p>}
-      <ul className="problems" aria-label="这次将处理的文件" key={start}>
+      {!cancelled && warnings > 0 && <p className="callout bad">有 {count(warnings)} 个文件存在媒体差异或未核对的内容，请查看清单中的提示。</p>}
+      <ul className="problems" aria-label={cancelled ? "已取消自动勾选的文件" : "这次将处理的文件"} key={start}>
         {items.slice(start, end).map((item) => (
           <li key={item.key}>
-            <PlannedPath path={fullPath(dirs[item.dir], item.name)} />
+            <PlannedPath path={fullPath(dirs[item.dir], item.name)} cancelled={cancelled} />
             {(item.flags & FLAG.attributes) !== 0 && <span className="own some">只读、隐藏或系统文件</span>}
+            {(item.flags & FLAG.dirAttributes) !== 0 && <span className="own some">所在目录或上级目录有隐藏或系统属性</span>}
             {last.has(item.key) && <span className="own some">未核实到主内容和附加数据均一致的备份</span>}
             {item.keeper && <PlannedPath path={fullPath(dirs[item.keeper.dir], item.keeper.name)} keep />}
+            {item.keeper && (item.keeper.flags & FLAG.dirAttributes) !== 0 && <span className="own some">保留文件位于隐藏或系统目录中</span>}
             {item.setup && setupNotes(item.setup).map((n) => <span key={n.text} className={n.lost ? "own some" : "muted"}>{n.text}</span>)}
+            {item.ai && aiNotes(item.ai).map((n) => <span key={n.text} className={n.lost ? "own some" : "muted"}>{n.text}</span>)}
+            {item.song && songNotes(item.song).filter((n) => n.text !== item.media_warning).map((n) => <span key={n.text} className={n.lost ? "own some" : "muted"}>{n.text}</span>)}
             {item.media_warning && <span className="own some">{item.media_warning}</span>}
           </li>
         ))}
@@ -66,6 +70,16 @@ function PlannedFiles({ items, dirs, lastCopies }: { items: PlannedItem[]; dirs:
         </div>
       )}
     </>
+  );
+}
+
+export function ReviewDefaults({ items, dirs, onClose }: { items: PlannedItem[]; dirs: string[]; onClose: () => void }) {
+  return (
+    <Dialog title={`已取消 ${count(items.length)} 个自动勾选`} size="wide" onClose={onClose}
+      actions={<button autoFocus onClick={onClose}>返回清单</button>}>
+      <p>更换保留文件后发现以下差异，本次没有删除文件。请核对后再决定是否手动勾选。</p>
+      <PlannedFiles items={items} dirs={dirs} lastCopies={[]} cancelled />
+    </Dialog>
   );
 }
 
@@ -133,6 +147,7 @@ export function Confirm({ plan, action, tab, losing, hidden, result, items, onCa
             </tbody>
           </table>
           {result.mode === "compare" && <p className="muted">只处理 B 侧列出的文件，A 侧全部保留。</p>}
+          {!!s.guarded_only && <p className="callout bad">其中 {count(s.guarded_only)} 份仅核实到程序、项目、隐藏或其他受保护位置内的副本。请另行确认备份。</p>}
           <PlannedFiles items={items} dirs={result.dirs} lastCopies={plan.last_copies} />
           {tab === "files" ? (
             <p className="muted">动手前会把每一份和留下的那份从头到尾重新核对一遍，对不上的不删。大文件要等一会儿，中途可以停。</p>

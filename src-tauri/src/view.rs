@@ -23,9 +23,10 @@ pub const FLAG_RUNS: u32 = 128;
 pub const FLAG_STREAM: u32 = 256;
 pub const FLAG_FORMAT: u32 = 512;
 pub const FLAG_ATTRIBUTES: u32 = 1024;
+pub const FLAG_DIR_ATTRIBUTES: u32 = 2048;
 /// 有这些标记的不自动勾选
 const NOT_AUTOMATIC: u32 = FLAG_PROGRAM | FLAG_PROJECT | FLAG_APP_DATA | FLAG_HARD_LINK | FLAG_MAYBE_SAME
-    | FLAG_RUNS | FLAG_STREAM | FLAG_FORMAT | FLAG_ATTRIBUTES;
+    | FLAG_RUNS | FLAG_STREAM | FLAG_FORMAT | FLAG_ATTRIBUTES | FLAG_DIR_ATTRIBUTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -409,6 +410,9 @@ impl Builder<'_> {
         if file.attributes != 0 {
             flags |= FLAG_ATTRIBUTES;
         }
+        if dir.attributes != 0 {
+            flags |= FLAG_DIR_ATTRIBUTES;
+        }
         if file.ea != EaState::Empty || file.streams.as_ref().is_none_or(|names| !names.is_empty()) {
             flags |= FLAG_STREAM;
         }
@@ -467,7 +471,8 @@ impl Builder<'_> {
         let full: Vec<String> = items.iter().map(|i| join(&self.paths[i.dir as usize], &i.name)).collect();
         let free: Vec<usize> = (0..items.len()).filter(|&i| items[i].flags & NOT_AUTOMATIC == 0).collect();
         if self.snap.mode == Mode::Compare {
-            let ordinary = items.iter().any(|i| i.side == 0 && i.flags & (FLAG_ATTRIBUTES | FLAG_APP_DATA) == 0);
+            let ordinary = items.iter().any(|i| i.side == 0 && i.flags
+                & (FLAG_ATTRIBUTES | FLAG_DIR_ATTRIBUTES | FLAG_PROGRAM | FLAG_PROJECT | FLAG_APP_DATA) == 0);
             for &i in &free {
                 items[i].tick = ordinary && items[i].side == 1;
             }
@@ -557,6 +562,9 @@ pub(crate) fn media_warning(current: &Media, kept: &Media, different: u8, same_p
         return (!notes.is_empty()).then(|| notes.join("，"));
     }
     let mut warnings = Vec::new();
+    if current.color_profile != kept.color_profile { warnings.push("视频色彩范围、原色或传递曲线不同，显示效果可能不同"); }
+    if current.playback != kept.playback { warnings.push("默认播放、强制字幕或评论轨等播放属性不同"); }
+    if current.annotation != kept.annotation { warnings.push("视频标题或轨道标题不同"); }
     if current.chapters || kept.chapters { warnings.push("包含章节，标题和时间未核实"); }
     if current.attachments || kept.attachments { warnings.push("含附件、封面或数据轨，未核实内容"); }
     if current.video_alpha || kept.video_alpha { warnings.push("视频含透明通道，透明度未逐帧核实"); }
@@ -804,6 +812,20 @@ fn similar_groups(b: &mut Builder, by_content: &[Vec<u32>], kind: Kind, ai: bool
 /// 截取片段时整轨摘要不能证明所选时间段内的轨道一致。
 pub(crate) fn clip_warning(current: &Media, kept: &Media) -> Option<String> {
     let mut notes = Vec::new();
+    for (label, m) in [("本段", current), ("保留件", kept)] {
+        if let Some(end) = m.audio_seconds.filter(|s| s - m.seconds > 0.001) {
+            let sound = match m.tail_signal {
+                Some(true) => "含声音信号，另一份是否保留了这段声音尚未核实",
+                Some(false) => "解码为静音",
+                None => "声音未核实",
+            };
+            notes.push(format!("{label}画面至 {:.3} 秒，首条音轨至 {end:.3} 秒，画面覆盖不含末尾 {:.3} 秒音轨（{sound}）",
+                m.seconds, end - m.seconds));
+        }
+    }
+    if current.color_profile != kept.color_profile { notes.push("视频色彩范围、原色或传递曲线不同".into()); }
+    if current.playback != kept.playback { notes.push("默认播放、强制字幕或评论轨等播放属性不同".into()); }
+    if current.annotation != kept.annotation { notes.push("视频标题或轨道标题不同".into()); }
     if current.audio.len().max(kept.audio.len()) > 1 || current.audio != kept.audio {
         notes.push(format!("音轨分别为 {} 和 {} 条，仅用第一条定位，其他音轨及语言未核实",
             current.audio.len(), kept.audio.len()));
@@ -1024,10 +1046,18 @@ fn sound_quality(song: &Song) -> (bool, i64) {
 pub(crate) fn song_facts(s: &Song, kept: &Song, only: f32, lacks: f32, other: bool) -> SongFacts {
     let mut warnings = Vec::new();
     if s.tracks.max(kept.tracks) > 1 {
-        warnings.push("多音轨录音只比了首条音轨，其他音轨未核对");
+        let track = |song: &Song| {
+            let mut text = format!("第 {} 条", song.track + 1);
+            if let Some(default) = song.default_track {
+                if default == song.track { text.push_str("（默认）"); }
+                else { text.push_str(&format!("（默认第 {} 条）", default + 1)); }
+            }
+            text
+        };
+        warnings.push(format!("本份比对{}音轨，保留件比对{}音轨，其他音轨未核对", track(s), track(kept)));
     }
     if s.side_signal != kept.side_signal {
-        warnings.push("左右声道差分不同，请核对立体声内容");
+        warnings.push("左右声道差分不同，请核对立体声内容".into());
     }
     SongFacts {
         tracks: s.tracks,
@@ -1219,12 +1249,14 @@ pub fn build(snap: &Snapshot, prefs: &Prefs) -> View {
     }
     let songs = song_groups(&mut b, &song_files);
     drop(song_files);
-    // 同字节的 BAK、DAT 等备份只出现在相同文件列表，不进入媒体删除组。
+    // 同字节的备份名只进相同文件列表，不能代替能实际查看的文档或安装包。
     for (files, c) in by_content.iter_mut().zip(&snap.contents) {
-        if let Some(media) = &c.media {
-            let kind = if media.seconds > 0.0 { Kind::Video } else { Kind::Image };
-            files.retain(|&id| crate::look::kind_of(&snap.files[id as usize].name) == Some(kind));
-        }
+        let kind = if let Some(media) = &c.media {
+            if media.seconds > 0.0 { Kind::Video } else { Kind::Image }
+        } else if c.chars.is_some() { Kind::Document }
+        else if c.setup.is_some() { Kind::Setup }
+        else { continue };
+        files.retain(|&id| crate::look::kind_of(&snap.files[id as usize].name) == Some(kind));
     }
     let images = similar_groups(&mut b, &by_content, Kind::Image, false);
     let videos = similar_groups(&mut b, &by_content, Kind::Video, false);

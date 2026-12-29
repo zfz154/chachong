@@ -124,7 +124,9 @@ fn select_roots(mode: Mode, roots: &[String], rules: &Exclusions) -> Result<(Vec
     let identities: Vec<_> = list.iter().map(|r| winfs::folder_identity(r)).collect();
     for (i, root) in list.iter().enumerate() {
         let covered = actual.iter().enumerate().any(|(j, other)| {
-            is_inside(&actual[i], other) || (j < i && same_path(&actual[i], other)
+            // 优先使用显式选中的真实入口。联接在前也不能挤掉它。
+            let rank = |n: usize| (!same_path(&list[n], &actual[n]), n);
+            is_inside(&actual[i], other) || (rank(j) < rank(i) && same_path(&actual[i], other)
                 && identities[i].zip(identities[j]).is_none_or(|(a, b)| a == b))
         });
         if !covered {
@@ -151,18 +153,15 @@ struct RawFile {
 #[derive(Default)]
 struct Listing {
     files: Vec<(String, u64, u64, u64, u32)>,
-    folders: Vec<String>,
+    folders: Vec<(String, u32)>,
     skips: Vec<Skip>,
-    program: bool,
-    portable: bool,
-    project: bool,
+    markers: Markers,
     links: u64,
     excluded: u64,
 }
 
 fn list_dir(path: &str, rules: &Exclusions) -> Listing {
     let mut out = Listing::default();
-    let mut portable = Portable::default();
     let fail = |out: &mut Listing, path: String, reason: Reason, dir: bool| {
         out.skips.push(Skip { path, reason, dir });
     };
@@ -193,7 +192,7 @@ fn list_dir(path: &str, rules: &Exclusions) -> Listing {
                 continue;
             }
         };
-        out.project |= is_project_marker(name);
+        out.markers.observe(name, meta.file_type().is_file());
         if meta.file_type().is_symlink() {
             // 链接指向的内容在别处，进去会重复计数，删错就是删原件
             out.links += 1;
@@ -201,11 +200,9 @@ fn list_dir(path: &str, rules: &Exclusions) -> Listing {
             if rules.skips_dir(path, name) {
                 out.excluded += 1;
             } else {
-                out.folders.push(name.to_string());
+                out.folders.push((name.to_string(), meta.file_attributes() & DIRECTORY_ATTRIBUTES));
             }
         } else {
-            out.program |= is_program_part(name);
-            out.portable |= portable.observe(name);
             if is_junk(name) || rules.skips_file(path, name) {
                 continue;
             }
@@ -224,6 +221,8 @@ fn list_dir(path: &str, rules: &Exclusions) -> Listing {
 #[derive(Default)]
 struct Tree {
     dirs: Vec<DirRec>,
+    // 入口上级只增加删除保护。实际目录决定内容是否参与比对，避免联接遮挡显式起点。
+    aliases: Vec<(Option<Protect>, u32)>,
     files: Vec<RawFile>,
     skips: Vec<Skip>,
     stats: Stats,
@@ -250,13 +249,14 @@ fn walk(roots: &[String], actual: &[String], volumes: &[Volume], rules: &Exclusi
     let mut tree = Tree::default();
     let mut level: Vec<(u32, String)> = Vec::new();
     for (i, root) in roots.iter().enumerate() {
+        let (protect, attributes) = protect_from_above(&actual[i], &shared);
+        tree.aliases.push(if same_path(root, &actual[i]) { (None, 0) } else { protect_from_above(root, &shared) });
         tree.dirs.push(DirRec {
             parent: NO_PARENT,
             name: root.clone(),
             root: i as u16,
-            protect: protect_from_above(&actual[i], &shared).or_else(|| {
-                if same_path(root, &actual[i]) { None } else { protect_from_above(root, &shared) }
-            }),
+            protect,
+            attributes,
             loose_program: false,
         });
         level.push((i as u32, root.clone()));
@@ -280,15 +280,13 @@ fn walk(roots: &[String], actual: &[String], volumes: &[Volume], rules: &Exclusi
         for ((id, path), listing) in level.into_iter().zip(listings) {
             let listing = listing?;
             let dir = &mut tree.dirs[id as usize];
-            if matches!(dir.protect, None | Some(Protect::Portable)) && (listing.program || listing.project || listing.portable) {
-                if shared.contains(&path) {
-                    dir.loose_program = listing.program;
-                } else {
-                    dir.protect = Some(if listing.project { Protect::Project }
-                        else if listing.program { Protect::Program } else { Protect::Portable });
-                }
+            let index = dir.root as usize;
+            if shared.contains(&path) || (dir.parent == NO_PARENT && shared.contains(&actual[index])) {
+                dir.loose_program = listing.markers.program;
+            } else {
+                dir.protect = stronger(dir.protect, listing.markers.protection());
             }
-            let (root, protect) = (dir.root, dir.protect);
+            let (root, protect, attributes) = (dir.root, dir.protect, dir.attributes);
             tree.stats.folders += listing.folders.len() as u64;
             tree.stats.links += listing.links;
             tree.stats.excluded += listing.excluded;
@@ -306,13 +304,13 @@ fn walk(roots: &[String], actual: &[String], volumes: &[Volume], rules: &Exclusi
                 tree.stats.bytes += size;
                 tree.files.push(RawFile { dir: id, name, size, mtime, ctime, attributes });
             }
-            for name in listing.folders {
+            for (name, child_attrs) in listing.folders {
                 let child = tree.dirs.len() as u32;
                 next.push((child, join(&path, &name)));
                 tree.dirs.push(DirRec {
                     parent: id,
-                    protect: if protect == Some(Protect::Portable) { protect_by_name(&name).or(protect) }
-                        else { protect.or_else(|| protect_by_name(&name)) },
+                    protect: stronger(protect, protect_by_name(&name)),
+                    attributes: attributes | child_attrs,
                     name,
                     root,
                     loose_program: false,
@@ -746,13 +744,15 @@ fn find_similar(
     let mut looked = 0;
     for (i, f) in tree.files.iter().enumerate() {
         let dir = &tree.dirs[f.dir as usize];
-        // 软件自己存的数据里小图多得很，而且本来就不该动
+        if f.size == 0 || look::kind_of(&f.name) != Some(kind) { continue; }
+        // 明确选入项目内部的资料目录时仍比较正文，保护标记和手动选择规则保持不变。
         let private = dir.protect == Some(Protect::AppData)
-            // 项目里的说明、许可文件到处都是一样的
             || kind == Kind::Document && dir.protect == Some(Protect::Project)
+                && tree.dirs[dir.root as usize].protect != Some(Protect::Project)
             // 装好的程序不是安装包
             || kind == Kind::Setup && !matches!(dir.protect, None | Some(Protect::Portable));
-        if f.size == 0 || look::kind_of(&f.name) != Some(kind) || private {
+        if private {
+            if kind == Kind::Document { tree.stats.excluded_docs += 1; }
             continue;
         }
         let path = join(&dir_path(&tree.dirs, f.dir), &f.name);
@@ -937,6 +937,9 @@ fn assemble(request: &Request, roots: Vec<String>, actual_roots: Vec<String>, mu
     let mut dirs = Vec::new();
     for (i, mut dir) in std::mem::take(&mut tree.dirs).into_iter().enumerate() {
         if needed[i] {
+            let (alias, attrs) = tree.aliases[dir.root as usize];
+            dir.protect = stronger(dir.protect, alias);
+            dir.attributes |= attrs;
             new_dir[i] = dirs.len() as u32;
             if dir.parent != NO_PARENT {
                 dir.parent = new_dir[dir.parent as usize];

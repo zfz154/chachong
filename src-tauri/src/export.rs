@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chrono::{Local, TimeZone};
 use rust_xlsxwriter::{Format, FormatAlign, Workbook, Worksheet, XlsxError};
 
-use crate::model::{Mode, Part, Snapshot};
-use crate::remove::{plan_similar, Action};
+use crate::model::{Alike, Mode, Pair, Part, Snapshot, Twin};
+use crate::remove::{plan_similar, Action, Plan};
 use crate::store::Ticks;
 use crate::view::*;
 
@@ -53,6 +53,7 @@ fn note(item: &Item) -> String {
         (FLAG_STREAM, "有附加数据流、扩展属性或未能核实，不自动勾选"),
         (FLAG_FORMAT, "副本的文件格式不一致，请先检查"),
         (FLAG_ATTRIBUTES, "只读、隐藏或系统文件，不自动勾选"),
+        (FLAG_DIR_ATTRIBUTES, "位于隐藏或系统目录中，不自动勾选"),
         (FLAG_RUNS, "可执行文件，不自动勾选"),
         (FLAG_MAYBE_SAME, "可能是同一个文件的两条路径"),
         (FLAG_NO_RECYCLE, "所在的盘没有回收站"),
@@ -154,6 +155,95 @@ fn setup_notes(s: &SetupFacts) -> String {
     out.join("；")
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum MediaList { Images, Videos, Ai, Songs }
+
+#[derive(serde::Serialize)]
+pub struct MediaCheck {
+    pub score: f32,
+    pub media_warning: Option<String>,
+    pub ai: Option<AiFacts>,
+    pub song: Option<SongFacts>,
+}
+
+fn key(a: u32, b: u32) -> (u32, u32) { (a.min(b), a.max(b)) }
+
+/// 导出表和确认页共用。像素相同的图片共用画面比对结果，元数据仍取实际两份。
+struct MediaPairs<'a> {
+    snap: &'a Snapshot,
+    list: MediaList,
+    pixels: HashMap<u32, u32>,
+    pairs: HashMap<(u32, u32), &'a Pair>,
+    ai: HashMap<(u32, u32), &'a Alike>,
+    songs: HashMap<(u32, u32), &'a Twin>,
+}
+
+impl<'a> MediaPairs<'a> {
+    fn new(snap: &'a Snapshot, list: MediaList) -> Self {
+        let mut result = Self {
+            snap, list, pixels: HashMap::new(), pairs: HashMap::new(), ai: HashMap::new(), songs: HashMap::new(),
+        };
+        if matches!(list, MediaList::Images | MediaList::Ai) {
+            for set in &snap.pixel_groups {
+                for &id in set { result.pixels.insert(id, set[0]); }
+            }
+        }
+        match list {
+            MediaList::Songs => result.songs.extend(snap.songs.iter().map(|t| (key(t.a, t.b), t))),
+            MediaList::Ai => result.ai.extend(snap.ai.iter().map(|p| (key(p.a, p.b), p))),
+            _ => result.pairs.extend(snap.pairs.iter().filter(|p| p.missing.is_none()).map(|p| (key(p.a, p.b), p))),
+        }
+        result
+    }
+
+    fn content(&self, id: u32) -> u32 {
+        self.pixels.get(&id).copied().unwrap_or(id)
+    }
+
+    fn check(&self, victim: u32, keeper: u32) -> Option<MediaCheck> {
+        let id = |f: u32| self.snap.files[f as usize].content;
+        let (a, b) = (self.content(id(victim)), self.content(id(keeper)));
+        let current = &self.snap.contents[id(victim) as usize];
+        let kept = &self.snap.contents[id(keeper) as usize];
+        let ids = key(a, b);
+        let mut check = MediaCheck { score: 100.0, media_warning: None, ai: None, song: None };
+        if self.list == MediaList::Songs {
+            let (only, lacks) = if a == b { (0.0, 0.0) } else {
+                let t = self.songs.get(&ids)?;
+                check.score = t.score;
+                if a == t.a { t.gone } else { (t.gone.1, t.gone.0) }
+            };
+            check.song = Some(song_facts(current.song.as_ref()?, kept.song.as_ref()?, only, lacks, check.score < crate::songs::SAME));
+            return Some(check);
+        }
+        let mut mask = 0;
+        if a == b && self.list == MediaList::Ai {
+            check.ai = Some(AiFacts { mirrored: false, turned: false, part: None, more: None });
+        } else if a != b {
+            if self.list == MediaList::Ai {
+                let p = self.ai.get(&ids)?;
+                let share = Some(p.place.w * p.place.h * 100.0).filter(|s| *s < 96.0);
+                let inside = (p.a == a) == p.first_inside;
+                check.score = p.score;
+                check.ai = Some(AiFacts { mirrored: p.place.mirrored, turned: p.place.turns != 0,
+                    part: share.filter(|_| inside), more: share.filter(|_| !inside) });
+            } else {
+                let p = self.pairs.get(&ids)?;
+                check.score = p.score;
+                mask = p.differing_frames;
+            }
+        }
+        check.media_warning = media_warning(current.media.as_ref()?, kept.media.as_ref()?, mask, a == b);
+        Some(check)
+    }
+}
+
+/// 只取本次获准处理的项目，并按方案指定的保留文件确定方向。
+pub fn media_checks(snap: &Snapshot, list: MediaList, plan: &Plan) -> HashMap<u32, MediaCheck> {
+    let media = MediaPairs::new(snap, list);
+    plan.keepers.iter().filter_map(|(&victim, &keeper)| Some((victim, media.check(victim, keeper)?))).collect()
+}
+
 struct Styles {
     head: Format,
     date: Format,
@@ -202,29 +292,28 @@ fn write_groups(
     let ai = title == "AI 认为像";
     let songs = title == "同一首歌";
     let setups = title == "新旧安装包";
-    let pictures = title == "相似图片" || ai;
-    if docs || pictures {
-        for set in if docs { &snap.normalized } else { &snap.pixel_groups } {
+    let media = match title {
+        "相似图片" => Some(MediaList::Images),
+        "相似视频" => Some(MediaList::Videos),
+        "AI 认为像" => Some(MediaList::Ai),
+        "同一首歌" => Some(MediaList::Songs),
+        _ => None,
+    }.map(|list| MediaPairs::new(snap, list));
+    if docs {
+        for set in &snap.normalized {
             for &id in set { normal.insert(id, set[0]); }
         }
     }
     let content = |key: u32| {
         let id = snap.files[key as usize].content;
-        normal.get(&id).copied().unwrap_or(id)
+        media.as_ref().map_or_else(|| normal.get(&id).copied().unwrap_or(id), |m| m.content(id))
     };
-    let key = |a: u32, b: u32| (a.min(b), a.max(b));
     let mut pairs = HashMap::new();
-    let mut twins = HashMap::new();
     let mut clips_by_key = HashMap::new();
-    let mut ai_by_key = HashMap::new();
-    if songs {
-        twins.extend(snap.songs.iter().map(|p| (key(p.a, p.b), p)));
-    } else if clips {
+    if clips {
         clips_by_key.extend(snap.clips.iter().map(|p| (key(p.a, p.b), p)));
-    } else if ai {
-        ai_by_key.extend(snap.ai.iter().map(|p| (key(p.a, p.b), p)));
-    } else if similar && !setups {
-        pairs.extend(snap.pairs.iter().filter(|p| p.missing.is_some() == docs).map(|p| (key(p.a, p.b), p)));
+    } else if docs {
+        pairs.extend(snap.pairs.iter().filter(|p| p.missing.is_some()).map(|p| (key(p.a, p.b), p)));
     }
     if docs {
         columns.extend([("字数", 11.0), ("留下的那份没有的字数", 20.0), ("留下的那份多出的字数", 20.0)]);
@@ -284,15 +373,16 @@ fn write_groups(
                 details.score = None;
                 details.clip = None;
                 details.ai = None;
-                if !own && verified {
-                    if a == b {
-                        details.score = Some(100.0);
-                    } else if songs {
-                        if let Some(t) = twins.get(&ids) {
-                            let (only, lacks) = if a == t.a { t.gone } else { (t.gone.1, t.gone.0) };
-                            details.song = Some(song_facts(current.song.as_ref().unwrap(), kept.song.as_ref().unwrap(),
-                                only, lacks, t.score < crate::songs::SAME));
+                if let Some(keeper) = reference.filter(|_| !own) {
+                    if let Some(media) = &media {
+                        if let Some(check) = media.check(item.key, keeper) {
+                            details.score = Some(check.score);
+                            details.ai = check.ai;
+                            details.song = check.song;
+                            details.media_warning = check.media_warning;
                         } else { verified = false; }
+                    } else if a == b {
+                        details.score = Some(100.0);
                     } else if setups {
                         details.setup = Some(setup_facts(current.setup.as_ref().unwrap(), kept.setup.as_ref().unwrap(), false));
                     } else if clips {
@@ -301,22 +391,9 @@ fn write_groups(
                             details.clip = Some(clip_comparison(&c.parts, a != c.a, current.media.as_ref().unwrap().seconds,
                                 kept.media.as_ref().unwrap().seconds));
                         } else { verified = false; }
-                    } else if ai {
-                        if let Some(p) = ai_by_key.get(&ids) {
-                            let share = Some(p.place.w * p.place.h * 100.0).filter(|s| *s < 96.0);
-                            let inside = (p.a == a) == p.first_inside;
-                            details.score = Some(p.score);
-                            details.ai = Some(AiFacts { mirrored: p.place.mirrored, turned: p.place.turns != 0,
-                                part: share.filter(|_| inside), more: share.filter(|_| !inside) });
-                        } else { verified = false; }
                     } else if let Some(p) = pairs.get(&ids) {
                         details.score = Some(p.score);
                     } else { verified = false; }
-                    if verified && !docs && !setups && !songs && !clips {
-                        let mask = pairs.get(&ids).map_or(0, |p| p.differing_frames);
-                        details.media_warning = details.media.as_ref().zip(kept.media.as_ref())
-                            .and_then(|(m, k)| media_warning(m, k, mask, a == b));
-                    }
                 }
                 &details
             } else { item };
@@ -413,6 +490,19 @@ fn save_workbook(book: &mut Workbook, path: &Path) -> Result<(), XlsxError> {
         writer.flush()?;
         writer.get_ref().sync_all()?;
         drop(writer);
+        // 替换目录项不会保留原表的 NTFS 附加数据。发现此类数据时保留原件并提示另存。
+        let name = path.to_string_lossy();
+        let _existing = match crate::winfs::open_to_recycle(&name) {
+            Ok(old) => {
+                if crate::winfs::extended_attributes(&old) != crate::model::EaState::Empty
+                    || crate::winfs::named_streams(&name).is_none_or(|s| !s.is_empty()) {
+                    return Err(std::io::Error::other("原表含附加数据或无法核实，请使用新文件名另存，原表已保留").into());
+                }
+                Some(old)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         fs::rename(&tmp, &path)?;
         Ok(())
     })();
@@ -458,7 +548,14 @@ pub fn write(path: &Path, snap: &Snapshot, view: &View, ticks: &Ticks) -> Result
         }
         let sheet = start_sheet(&mut book, "汇总", &[("项目", 26.0), ("内容", 80.0)], &styles.head)?;
         let time = Local.timestamp_millis_opt(snap.finished).single();
-        let saving: u64 = view.groups.iter().map(|g| g.saving).sum();
+        let theoretical: u64 = view.groups.iter().map(|g| g.saving).sum();
+        // 对比只统计可以由 A 侧完整保留的独立文件。复用正式方案的附加数据核验。
+        let saving = if compare {
+            let candidates: Vec<_> = view.groups.iter().flat_map(|g| &g.items)
+                .filter(|item| item.side == 1 && item.flags & FLAG_HARD_LINK == 0)
+                .map(|item| item.key).collect();
+            crate::remove::plan(snap, &candidates, Action::Delete).summary.bytes
+        } else { theoretical };
         let mut lines = vec![
             ("扫描完成时间", time.map_or(String::new(), |t| t.format("%Y-%m-%d %H:%M").to_string())),
             ("扫描的文件夹", snap.roots.join("\n")),
@@ -475,6 +572,13 @@ pub fn write(path: &Path, snap: &Snapshot, view: &View, ticks: &Ticks) -> Result
             ("新旧安装包的组数", view.setups.len().to_string()),
             ("没能检查的", snap.stats.skipped.to_string()),
         ];
+        if compare {
+            lines.push(("B 侧理论重复量", size_text(theoretical)));
+            lines.push(("可省空间口径", "按导出时可制定的删除方案统计，实际处理前仍须核对文件内容和位置。".into()));
+        }
+        if snap.stats.excluded_docs > 0 {
+            lines.push(("受保护目录中未比较正文的文档", snap.stats.excluded_docs.to_string()));
+        }
         if snap.stats.limited {
             lines.push(("相似比对范围", "部分候选未逐一核对，请缩小范围复查".to_string()));
         }

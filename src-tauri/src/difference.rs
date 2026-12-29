@@ -243,7 +243,10 @@ pub fn compare(a: String, b: String) -> Difference {
             out.more_places += 1;
             continue;
         }
-        let before = x.start.checked_sub(1).map_or("", |u| a.text[a.units[u].text.0..a.units[u].text.1].trim());
+        // Markdown 表头和首行之间还有一行 |---|---|，此处需要的是付款方等列名。
+        let before = a.units[..x.start].iter().rev().map(|u| a.text[u.text.0..u.text.1].trim())
+            .find(|s| !(s.contains('|') && s.chars().all(|c| c.is_whitespace() || "|:-".contains(c))))
+            .unwrap_or("");
         let skip = before.chars().count().saturating_sub(CONTEXT);
         let chapter = if y.is_empty() { a.chapter(x.start) } else { b.chapter(y.start) };
         let (left, right) = (a.sides(x), b.sides(y));
@@ -301,5 +304,13 @@ mod tests {
         let d = compare(a.into(), format!("{}\n\n{x}", y.trim_end_matches('。')));
         assert_eq!((d.a.only, d.b.only, d.places.len()), (0, 0, 0));
         assert!(d.moved > 0);
+    }
+
+    #[test]
+    fn markdown_payment_change_shows_the_column_names() {
+        let row = |a, b| format!("| 项目 | 甲方支付 | 乙方支付 |\n|:---|---:|---:|\n|违约金|{a}|{b}|\n");
+        let d = compare(row("3000", "-"), row("-", "3000"));
+        assert_eq!((d.a.only, d.b.only), (1, 1));
+        assert!(d.places[0].before.contains("甲方支付 | 乙方支付"));
     }
 }

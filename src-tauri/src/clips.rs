@@ -140,7 +140,7 @@ fn moments(parts: &[Part]) -> Vec<(usize, f32, f32)> {
 
 fn listen(path: &str, ctl: &Control) -> Result<Vec<Mark>, VideoFail> {
     let mut listener = Listener::default();
-    video::sound(path, ctl, &mut |bytes| listener.feed(bytes))?;
+    video::sound(path, 0, ctl, &mut |bytes| listener.feed(bytes))?;
     Ok(listener.finish())
 }
 
@@ -317,7 +317,12 @@ pub(crate) fn find(
         sounds[n] = Some(marks);
     }
     cache.touch_sounds(ids.iter().map(|&i| list[i].path.as_str()));
-    let sounds: Vec<Vec<Mark>> = sounds.into_iter().map(Option::unwrap_or_default).collect();
+    // 画面结束后的声音不能用于定位画面，长片和片段两边都按各自的画面终点截断。
+    let sounds: Vec<Vec<Mark>> = sounds.into_iter().enumerate().map(|(n, marks)| {
+        let mut marks = marks.unwrap_or_default();
+        marks.retain(|m| m.at as f32 * TICK < seconds(ids[n]));
+        marks
+    }).collect();
     found.silent = sounds.iter().filter(|m| m.is_empty()).count() as u64;
 
     prog.start(Phase::Matching, 0, 0);

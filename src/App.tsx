@@ -7,7 +7,7 @@ import { samePath } from "./lib/format.ts";
 import * as r from "./lib/results.ts";
 import { Folders } from "./components/Folders.tsx";
 import type { ListActions } from "./components/GroupList.tsx";
-import { ACTION_NAMES, Confirm, Removed, Removing } from "./components/Remove.tsx";
+import { ACTION_NAMES, Confirm, Removed, Removing, ReviewDefaults } from "./components/Remove.tsx";
 import { BottomBar, ResultsPane, Sidebar } from "./components/Results.tsx";
 import { ScanPanel } from "./components/ScanPanel.tsx";
 import { SettingsDialog } from "./components/SettingsDialog.tsx";
@@ -17,6 +17,7 @@ const IDLE: api.Status = { busy: null, paused: false, stopping: false, progress:
 
 type Open =
   | { kind: "settings" }
+  | { kind: "review"; items: r.PlannedItem[]; result: api.Result }
   | { kind: "confirm"; action: api.Action; plan: api.Plan; tab: api.Tab; losing: number; hidden: number; result: api.Result; items: r.PlannedItem[] }
   | { kind: "removed"; done: Extract<api.Finished, { kind: "removed" }> }
   | { kind: "closing" };
@@ -40,7 +41,7 @@ export default function App() {
   const [pending, setPending] = useState(false);
   const [saving, setSaving] = useState(false);
   const [adding, setAdding] = useState(false);
-  const busy = loading || readError !== null || pending || saving || adding || status.busy !== null || status.finished !== null;
+  const busy = loading || !settings || pending || saving || adding || status.busy !== null || status.finished !== null;
   const [watching, setWatching] = useState(0);
   const [open, setOpen] = useState<Open | null>(null);
   const [note, setNote] = useState<Note | null>(null);
@@ -98,7 +99,7 @@ export default function App() {
   const load = useCallback(async () => {
     const id = ++loadingId.current;
     setLoading(true);
-    setOpen((old) => old?.kind === "confirm" ? null : old);
+    setOpen((old) => old?.kind === "confirm" || old?.kind === "review" ? null : old);
     try {
       if (!now.current.settings) {
         const initial = await api.getSettings();
@@ -181,13 +182,20 @@ export default function App() {
   // ---------- 设置和文件夹 ----------
 
   const settingsWrites = useRef(Promise.resolve());
+  const queueFailure = useRef<string | null>(null);
+  const queueFailed = useCallback((e: unknown) => {
+    queueFailure.current = String(e);
+    fail(e);
+  }, [fail]);
   const update = useCallback(
     async (next: api.Settings) => {
       const before = now.current.settings;
+      if (!now.current.busy) queueFailure.current = null;
       now.current.settings = next;
       setSettings(next);
       setSaving(true);
-      const write = settingsWrites.current.catch(() => {}).then(async () => {
+      let saved = true;
+      const write: Promise<void> = settingsWrites.current.then(async () => {
         const switched = before?.mode !== next.mode;
         const scopeChanged = switched || !sameList(next.roots, before.roots) || !sameList(next.exclude, before.exclude)
           || (next.mode === "compare" && !sameList(next.compare, before.compare));
@@ -195,36 +203,35 @@ export default function App() {
         if (refresh) await flush();
         await api.saveSettings(next);
         if (refresh) await load();
-      });
-      settingsWrites.current = write;
-      try {
-        await write;
-        return settingsWrites.current === write;
-      } catch (e) {
+      }).catch(async (e) => {
+        saved = false;
+        queueFailed(e);
         if (settingsWrites.current === write) {
           const current = await api.getSettings().catch(() => before);
+          if (settingsWrites.current !== write) return;
           now.current.settings = current;
           setSettings(current);
         }
-        fail(e);
-        return false;
-      } finally {
-        if (settingsWrites.current === write) setSaving(false);
-      }
+      });
+      settingsWrites.current = write;
+      await write;
+      if (settingsWrites.current === write) setSaving(false);
+      return saved && settingsWrites.current === write;
     },
-    [load, flush, fail],
+    [load, flush, queueFailed],
   );
 
   // 校验和保存按拖入先后执行。等待慢目录时仍然接受下一批，但不能先按旧范围扫描。
   const folderTasks = useRef(Promise.resolve());
   const enqueueFolders = useCallback((task: () => Promise<void>) => {
+    if (!now.current.busy) queueFailure.current = null;
     setAdding(true);
-    const next = folderTasks.current.then(task).catch(fail);
+    const next = folderTasks.current.then(task).catch(queueFailed);
     folderTasks.current = next;
     void next.finally(() => {
       if (folderTasks.current === next) setAdding(false);
     });
-  }, [fail]);
+  }, [queueFailed]);
 
   const addRoots = useCallback(
     async (paths: string[]) => {
@@ -233,7 +240,7 @@ export default function App() {
         try {
           added.push(await api.checkFolder(input));
         } catch (e) {
-          fail(e);
+          queueFailed(e);
         }
       }
       if (!added.length) return;
@@ -246,7 +253,7 @@ export default function App() {
       }
       await update({ ...now.current.settings!, roots });
     },
-    [update, say, fail],
+    [update, say, queueFailed],
   );
 
   const setSide = useCallback(
@@ -257,10 +264,10 @@ export default function App() {
         compare[side] = path;
         await update({ ...now.current.settings!, compare });
       } catch (e) {
-        fail(e);
+        queueFailed(e);
       }
     },
-    [update, fail],
+    [update, queueFailed],
   );
 
   const addTo = useCallback(
@@ -270,7 +277,7 @@ export default function App() {
         try {
           added.push(await api.checkFolder(input));
         } catch (e) {
-          fail(e);
+          queueFailed(e);
         }
       }
       // 校验期间可能已经移除了旧的排除或优先项。
@@ -279,7 +286,7 @@ export default function App() {
       for (const path of added) if (!next.some((x) => samePath(x, path))) next.push(path);
       if (next.length !== current[list].length) await update({ ...current, [list]: next });
     },
-    [update, fail],
+    [update, queueFailed],
   );
 
   const star = (path: string) => {
@@ -308,7 +315,7 @@ export default function App() {
             ]);
             await update({ ...now.current.settings!, compare });
           } catch (e) {
-            fail(`本次拖入未生效，两侧目录均未更改。请核对路径。${e}`);
+            queueFailed(`本次拖入未生效，两侧目录均未更改。请核对路径。${e}`);
           }
         });
         return;
@@ -323,9 +330,27 @@ export default function App() {
       });
     });
     return () => void listening.then((stop) => stop());
-  }, [addRoots, setSide, enqueueFolders, update, fail]);
+  }, [addRoots, setSide, enqueueFolders, update, queueFailed]);
 
   // ---------- 关窗口 ----------
+
+  const finishWrites = useCallback(async () => {
+    // 检查目录会入队新设置，保存设置又可能重载勾选。等待期间新增的操作也要等完。
+    for (;;) {
+      const folders = folderTasks.current;
+      await folders;
+      const settings = settingsWrites.current;
+      await settings;
+      await flush();
+      if (folders !== folderTasks.current || settings !== settingsWrites.current) continue;
+      if (queueFailure.current !== null) {
+        const message = queueFailure.current;
+        queueFailure.current = null;
+        throw message;
+      }
+      return;
+    }
+  }, [flush]);
 
   useEffect(() => {
     const listening = getCurrentWindow().onCloseRequested(async (event) => {
@@ -335,20 +360,20 @@ export default function App() {
         return;
       }
       try {
-        await flush();
+        await finishWrites();
       } catch (e) {
         event.preventDefault();
-        fail("勾选尚未保存，窗口已保留。请检查保存位置后重新关闭。" + String(e));
+        fail("目录检查、设置或勾选保存失败，窗口已保留。请核对后重新关闭。" + String(e));
       }
     });
     return () => void listening.then((stop) => stop());
-  }, [flush, fail]);
+  }, [finishWrites, fail]);
 
   const stopAndClose = async () => {
     try {
       await api.stopJob();
       while ((await api.jobStatus()).busy) await new Promise((done) => setTimeout(done, 100));
-      await flush();
+      await finishWrites();
       await getCurrentWindow().destroy();
     } catch (e) {
       setOpen(null);
@@ -420,9 +445,19 @@ export default function App() {
       const plan = await api.planRemove(tab, tally.keys, action, shown.id);
       if (now.current.result !== shown || now.current.ticks !== allTicks) return;
       const keys = new Set(plan.keys);
-      const items = r.plannedItems(groups, keys, plan.keepers, plan);
+      const items = r.plannedItems(groups, keys, plan.keepers, plan, tab);
       if (items.length !== plan.summary.files || items.some((i) => !ticks.has(i.key) || (tab !== "files" && !i.keeper))) {
         throw new Error("处理清单和当前勾选不一致，请重新确认");
+      }
+      if (tab === "images" || tab === "videos") {
+        const review = r.changedDefaults(items, allTicks.checked?.[tab]);
+        if (review.length) {
+          const next = new Set(ticks);
+          for (const item of review) next.delete(item.key);
+          tick(next, review.map((i) => i.key));
+          setOpen({ kind: "review", items: review, result: shown });
+          return;
+        }
       }
       setOpen({ kind: "confirm", action, plan, tab, losing: r.losing(tab, groups, keys, plan.keepers, items), hidden, result: shown, items });
     } catch (e) {
@@ -468,15 +503,16 @@ export default function App() {
 
   const showLog = () => void api.openLog().catch((e) => say(String(e)));
 
-  if (readError) return (
+  const readFailure = readError && (
     <div className="crash" role="alert">
       <h1>{settings ? "未能恢复上次的勾选" : "未能读取设置"}</h1>
       <p>{readError}</p>
       <p>已保留原文件。请解除文件占用，或检查文件是否损坏后重试。</p>
+      {settings && <p>也可以切换模式，或直接重新扫描。扫描成功后，损坏的勾选文件会保留为 .bad 文件。</p>}
       <button className="primary" disabled={loading} onClick={() => void load()}>{loading ? "正在读取…" : "重新读取"}</button>
     </div>
   );
-  if (!settings) return note ? <Toast note={note} onClose={() => setNote(null)} /> : null;
+  if (!settings) return readFailure || (note ? <Toast note={note} onClose={() => setNote(null)} /> : null);
 
   const scanning = status.busy === "scan";
   const exportOnly = filter.category === "skips" || !shown || !r.groupsOf(shown, tab).length;
@@ -485,7 +521,7 @@ export default function App() {
       <Folders
         settings={settings}
         busy={busy}
-        again={shown !== null}
+        again={shown !== null || readError !== null}
         dropping={dropping}
         onMode={(mode) => {
           setFilter(r.NO_FILTER);
@@ -512,7 +548,7 @@ export default function App() {
             <ScanPanel status={status} settings={settings} />
           ) : loading || status.finished ? (
             <div className="empty">正在更新结果…</div>
-          ) : shown ? (
+          ) : readFailure || (shown ? (
             <ResultsPane
               result={shown}
               settings={settings}
@@ -529,7 +565,7 @@ export default function App() {
             />
           ) : (
             <Welcome settings={settings} />
-          )}
+          ))}
         </main>
       </div>
       {shown && !busy && (!exportOnly || shown.stats.skipped > 0) && (
@@ -548,6 +584,9 @@ export default function App() {
       )}
       {open?.kind === "confirm" && shown === open.result && !busy && (
         <Confirm {...open} onCancel={() => setOpen(null)} onGo={() => void go(open.plan)} />
+      )}
+      {open?.kind === "review" && shown === open.result && !busy && (
+        <ReviewDefaults items={open.items} dirs={shown.dirs} onClose={() => setOpen(null)} />
       )}
       {status.busy === "remove" && open?.kind !== "closing" && <Removing status={status} />}
       {open?.kind === "removed" && <Removed done={open.done} onClose={() => setOpen(null)} onLog={showLog} />}

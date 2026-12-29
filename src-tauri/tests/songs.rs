@@ -151,6 +151,27 @@ fn versions_of_a_song_are_grouped_and_others_are_not() {
 }
 
 #[test]
+fn a_silent_first_track_uses_the_default_track_and_its_codec() {
+    let lab = Lab::new("fallback-track");
+    for (name, maps) in [("ref.wav", &["-map", "0:a"][..]), ("multi.mka", &["-map", "1:a", "-map", "0:a",
+        "-c:a:1", "flac", "-disposition:a:0", "0", "-disposition:a:1", "default"][..])] {
+        assert!(Command::new(video::tool().unwrap()).args(["-v", "error", "-nostdin", "-filter_threads", "1",
+            "-f", "lavfi", "-i", "anoisesrc=color=pink:sample_rate=8000:duration=26:seed=1047",
+            "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono:d=26", "-c:a:0", "pcm_s16le", "-threads", "1"])
+            .args(maps).arg(lab.path(name)).status().unwrap().success());
+    }
+    let cache = memory();
+    for _ in 0..2 {
+        let snap = lab.try_scan(Mode::Find, &["."], &cache).unwrap();
+        let v = view(&snap);
+        let facts = item(&v, "multi.mka").song.as_ref().unwrap();
+        assert_eq!(facts.codec, "flac");
+        assert!(facts.track_warning.as_ref().unwrap().contains("第 2 条"));
+        assert!(v.songs[0].items.iter().all(|i| !i.tick));
+    }
+}
+
+#[test]
 fn additional_audio_tracks_are_kept_and_reported() {
     let lab = Lab::new("music-tracks");
     for name in ["brief", "full"] {

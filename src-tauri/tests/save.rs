@@ -30,7 +30,7 @@ fn results_survive_closing_the_program() {
     assert_eq!(describe(&lab, &view(&back)), describe(&lab, &view(&snap)));
     assert_eq!(back.finished, snap.finished);
 
-    let kept = std::collections::HashMap::from([("images".to_string(), vec![3, 7])]);
+    let kept = Some(std::collections::HashMap::from([("images".to_string(), vec![3, 7])]));
     store.save_ticks(Mode::Find, &Ticks { finished: snap.finished, keys: vec![1, 5], kept: kept.clone(), ..Default::default() }).unwrap();
     let hold = fs::OpenOptions::new().read(true).share_mode(0).open(store.dir.join("ticks-find.json")).unwrap();
     assert!(store.ticks(Mode::Find, snap.finished).unwrap_err().contains("读取勾选失败"));
@@ -65,6 +65,45 @@ fn results_survive_closing_the_program() {
     for name in ["settings.json", "ticks-find.json"] {
         assert_eq!(fs::read_to_string(store.dir.join(name)).unwrap(), "{ 坏了");
     }
+}
+
+#[test]
+fn save_uses_new_files_and_rescan_preserves_bad_ticks() {
+    let lab = Lab::new("safe-store");
+    lab.write("files/a", b"same");
+    lab.write("files/b", b"same");
+    let snap = lab.scan(&["files"]);
+    let store = Store::new(lab.path("data").into()).unwrap();
+    let backup = store.dir.join("backup");
+    fs::write(&backup, b"unchanged").unwrap();
+    for name in ["settings.json", "result-find.json", "ticks-find.json"] {
+        fs::hard_link(&backup, store.dir.join(format!("{name}.tmp"))).unwrap();
+        fs::hard_link(&backup, store.dir.join(format!("{name}.{}-0.tmp", std::process::id()))).unwrap();
+    }
+    store.save_settings(&Settings::default()).unwrap();
+    store.save_snapshot(&snap).unwrap();
+    store.save_ticks(Mode::Find, &Ticks { finished: snap.finished, ..Default::default() }).unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), b"unchanged");
+
+    let path = store.dir.join("ticks-find.json");
+    for suffix in ["", r#","kept":{}"#, r#","checked":{}"#, r#","checked":{},"kept":{}"#] {
+        fs::write(&path, format!(r#"{{"finished":1,"keys":[0]{suffix}}}"#)).unwrap();
+        let saved = store.ticks(Mode::Find, 1).unwrap().unwrap();
+        assert_eq!(saved.keys, [0]);
+        let json = serde_json::to_value(saved).unwrap();
+        for field in ["kept", "checked"] {
+            assert_eq!(json.get(field).is_some(), suffix.contains(field));
+        }
+    }
+    fs::write(&path, b"{").unwrap();
+    fs::write(store.dir.join("ticks-find.json.0.bad"), b"older").unwrap();
+    assert!(store.ticks(Mode::Find, 1).is_err());
+    store.preserve_bad_ticks(Mode::Compare).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+    store.preserve_bad_ticks(Mode::Find).unwrap();
+    assert_eq!(fs::read(store.dir.join("ticks-find.json.0.bad")).unwrap(), b"older");
+    assert_eq!(fs::read(store.dir.join("ticks-find.json.1.bad")).unwrap(), b"{");
+    assert!(store.ticks(Mode::Find, 2).unwrap().is_none());
 }
 
 #[test]

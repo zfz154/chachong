@@ -41,6 +41,7 @@ export const FLAG = {
   stream: 256,
   format: 512,
   attributes: 1024,
+  dirAttributes: 2048,
 } as const;
 
 export type Why =
@@ -135,6 +136,7 @@ export interface Stats {
   songs: number | null;
   setups: number | null;
   docs: number | null;
+  excluded_docs: number;
   no_video_tool: boolean;
 }
 
@@ -225,6 +227,12 @@ export interface Plan {
   /** 按本次方案实际保留的文件重新核对 */
   setup_checks: Record<number, NonNullable<Item["setup"]>>;
   clip_warnings: Record<number, string>;
+  media_checks: Record<number, {
+    score: number;
+    media_warning: string | null;
+    ai: NonNullable<Item["ai"]> | null;
+    song: NonNullable<Item["song"]> | null;
+  }>;
   /** 未核实到主内容与所需附加数据均一致的备份 */
   last_copies: number[];
   blocked_count: number;
@@ -233,6 +241,7 @@ export interface Plan {
     bytes: number;
     places: { root: string; files: number; bytes: number; remote: boolean }[];
     no_recycle: number;
+    guarded_only?: number;
     blocked: Problem[];
   };
 }

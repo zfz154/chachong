@@ -127,12 +127,90 @@ fn container_info(bytes: &[u8]) -> ContainerInfo {
         if let Some(brands) = bytes.get(8..end) {
             info.unverified_frames = brands.chunks_exact(4).enumerate().any(|(i, tag)| i != 1 && tag == b"avis");
         }
+        if let Some(meta) = boxes(bytes).find(|(kind, _)| *kind == b"meta").and_then(|(_, data)| data.get(4..)) {
+            info.annotation = item_annotations(bytes, meta);
+        }
+    } else if bytes.starts_with(b"GIF8") {
+        gif_info(bytes, &mut info);
+    } else if bytes.starts_with(b"BM") && bytes.len() >= 46 && u32::from_le_bytes(bytes[14..18].try_into().unwrap()) >= 40 {
+        // BITMAPINFOHEADER 及后续版本的 X/Y 每米像素数，两个 0 表示未指定。
+        if bytes[38..46] != [0; 8] {
+            info.resolution = Some(*blake3::hash(&bytes[38..46]).as_bytes());
+        }
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         png_info(&bytes[8..], &mut info);
     } else {
         tiff_info(bytes, &mut info);
     }
     info
+}
+
+/// HEIF/AVIF 的盒子长度含头部，长格式的头部另有 8 字节。
+fn boxes(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let size = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
+        let (header, end) = match size {
+            0 => (8, bytes.len()),
+            1 => (16, usize::try_from(u64::from_be_bytes(bytes.get(8..16)?.try_into().ok()?)).ok()?),
+            n => (8, n as usize),
+        };
+        let part = (bytes.get(4..8)?, bytes.get(header..end)?);
+        bytes = &bytes[end..];
+        Some(part)
+    })
+}
+
+/// 说明可能在 mdat 的任意位置。按 iinf 中的编号查 iloc，只比较说明的内容，不比较图片编码或偏移。
+fn item_annotations(bytes: &[u8], meta: &[u8]) -> Option<crate::model::Hash> {
+    fn number(input: &mut &[u8], len: usize) -> Option<usize> {
+        let mut buf = [0; 8];
+        buf.get_mut(8usize.checked_sub(len)?..)?.copy_from_slice(input.get(..len)?);
+        *input = &input[len..];
+        usize::try_from(u64::from_be_bytes(buf)).ok()
+    }
+    let field = |name: &[u8]| boxes(meta).find(|(kind, _)| *kind == name).map(|(_, data)| data);
+    let entries = field(b"iinf")?;
+    let mut ids = std::collections::HashSet::new();
+    for (_, entry) in boxes(entries.get(if *entries.first()? == 0 { 6.. } else { 8.. })?) {
+        let size = match entry.first() { Some(2) => 2, Some(3) => 4, _ => continue };
+        if matches!(entry.get(6+size..10+size), Some(b"Exif" | b"mime")) {
+            ids.insert(number(&mut entry.get(4..)?, size)?);
+        }
+    }
+    if ids.is_empty() { return None; }
+    let read = || {
+        let mut loc = field(b"iloc")?;
+        let version = number(&mut loc, 4)? >> 24;
+        let a = number(&mut loc, 1)?;
+        let b = number(&mut loc, 1)?;
+        let id_size = if version < 2 { 2 } else { 4 };
+        let mut hash = blake3::Hasher::new();
+        let mut found = 0;
+        for _ in 0..number(&mut loc, id_size)? {
+            let id = number(&mut loc, id_size)?;
+            let method = if version == 0 { 0 } else { number(&mut loc, 2)? & 15 };
+            let reference = number(&mut loc, 2)?;
+            let base = number(&mut loc, b >> 4)?;
+            let count = number(&mut loc, 2)?;
+            let note = ids.contains(&id);
+            if note {
+                if reference != 0 || count == 0 { return None; }
+                found += 1;
+            }
+            for _ in 0..count {
+                if version != 0 { number(&mut loc, b & 15)?; }
+                let start = base.checked_add(number(&mut loc, a >> 4)?)?;
+                let len = number(&mut loc, a & 15)?;
+                if !note { continue; }
+                let source = match method { 0 => bytes, 1 => field(b"idat")?, _ => return None };
+                if len == 0 || hash.count() + len as u64 > bytes.len() as u64 { return None; }
+                hash.update(&len.to_le_bytes()).update(source.get(start..)?.get(..len)?);
+            }
+        }
+        (found == ids.len()).then(|| *hash.finalize().as_bytes())
+    };
+    // 声明了说明但无法定位时，文件内容不同就不能认为说明相同。
+    Some(read().unwrap_or_else(|| *blake3::hash(bytes).as_bytes()))
 }
 
 /// IDAT 在第一个 fcTL 之前时是独立的封面，不包含在 acTL 的帧数中。
@@ -243,7 +321,7 @@ fn tiff_info(bytes: &[u8], info: &mut ContainerInfo) -> Option<u16> {
         }
         let target = match tag {
             // 标题、说明、作者、XMP、版权、IPTC、Photoshop、Windows 的标题和批注。
-            269 | 270 | 315 | 700 | 33432 | 33723 | 34377 | 40091..=40095 => &mut notes,
+            269 | 270 | 285 | 306 | 315 | 700 | 33432 | 33723 | 34377 | 40091..=40095 => &mut notes,
             282 | 283 | 296 => &mut density,
             34675 => {
                 if let Some(profile) = bytes.get(size(&entry[8..]) as usize..).and_then(|p| p.get(..n)) {
@@ -263,17 +341,19 @@ fn tiff_info(bytes: &[u8], info: &mut ContainerInfo) -> Option<u16> {
     turn
 }
 
-/// 跳过调色板和图像子块，仅在 GIF 应用扩展中读循环次数。
-fn gif_loops(bytes: &[u8]) -> Option<u32> {
-    if !bytes.starts_with(b"GIF8") { return None; }
+/// 跳过调色板和图像子块。批注和纯文本扩展可以在循环设置或最后一帧之后。
+fn gif_info(bytes: &[u8], info: &mut ContainerInfo) -> Option<()> {
     let palette = |flag: u8| if flag & 0x80 == 0 { 0 } else { 6usize << (flag & 7) };
     let mut tail = bytes.get(13 + palette(*bytes.get(10)?)..)?;
+    let mut notes = blake3::Hasher::new();
     while let Some(&marker) = tail.first() {
+        let start = tail;
+        let annotation = marker == 0x21 && matches!(tail.get(1), Some(0xfe | 0x01));
         match marker {
             0x21 => {
                 if tail.get(1) == Some(&0xff) && matches!(tail.get(2..14)?, b"\x0bNETSCAPE2.0" | b"\x0bANIMEXTS1.0")
                     && tail.get(14..16)? == [3,1] {
-                    return Some(u16::from_le_bytes(tail.get(16..18)?.try_into().ok()?) as u32);
+                    info.loops = Some(u16::from_le_bytes(tail.get(16..18)?.try_into().ok()?) as u32);
                 }
                 tail = tail.get(2..)?;
             }
@@ -285,8 +365,10 @@ fn gif_loops(bytes: &[u8]) -> Option<u32> {
             tail = tail.get(n+1..)?;
             if n == 0 { break; }
         }
+        if annotation { notes.update(&start[..start.len() - tail.len()]); }
     }
-    None
+    if notes.count() > 0 { info.annotation = Some(*notes.finalize().as_bytes()); }
+    Some(())
 }
 
 fn animation(reader: impl std::io::BufRead + std::io::Seek + 'static) -> Option<image::Frames<'static>> {
@@ -329,15 +411,30 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
     if png.frames > 0 {
         let frames = png.frames.checked_add(u32::from(png.cover))?;
         if frames as usize != png.frame_ms.len() { return None; }
+        let mut alpha = None;
         let p = if png.cover {
             decode(bytes, Size::Square(side), 0).ok()?.0
         } else {
             let first = animation(std::io::Cursor::new(bytes.to_vec()))?.next()?.ok()?;
+            if frames == 1 {
+                // 在缩放与垫白底前读完整画布，细小的半透明标记也要保留。
+                let pixels = first.buffer().as_raw();
+                if pixels.iter().skip(3).step_by(4).any(|&v| v != 255) {
+                    let mut hash = blake3::Hasher::new();
+                    let mut row = Vec::new();
+                    for part in pixels.chunks(4096) {
+                        row.clear();
+                        row.extend(part.iter().skip(3).step_by(4).flat_map(|&v| [v, v]));
+                        hash.update(&row);
+                    }
+                    alpha = Some(*hash.finalize().as_bytes());
+                }
+            }
             animation_picture(first, Size::Square(side))
         }.oriented(png.turn);
-        return Some(ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha: None,
+        return Some(ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha,
             frame_ms: png.frame_ms, loops: png.loops, cover: png.cover, color_profile: png.profile, flat_graphic: false,
-            annotation: png.annotation, resolution: png.resolution, unverified_frames: false, motion: false });
+            annotation: png.annotation, resolution: png.resolution, unverified_frames: bytes.get(24) == Some(&16), motion: false });
     }
     unsafe {
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -350,7 +447,7 @@ pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
         } else { png.frame_ms };
         let unverified_frames = png.unverified_frames || (!frame_ms.is_empty() && frame_ms.len() != frames as usize);
         let mut result = ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha: None,
-            frame_ms, loops: png.loops.or_else(|| gif_loops(bytes)), cover: false, color_profile: png.profile,
+            frame_ms, loops: png.loops, cover: false, color_profile: png.profile,
             unverified_frames, resolution: png.resolution,
             flat_graphic: false, annotation: png.annotation, motion: false };
         jpeg_info(bytes, &mut result);

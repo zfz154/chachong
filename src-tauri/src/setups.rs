@@ -128,7 +128,9 @@ const VARIANTS: &[(&str, &str)] = &[
     ("windows11", "win11"), ("windows10", "win10"), ("windows8.1", "win8.1"), ("windows8", "win8"), ("windows7", "win7"),
     ("windows 11", "win11"), ("windows 10", "win10"), ("windows 8.1", "win8.1"), ("windows 8", "win8"), ("windows 7", "win7"), ("windows xp", "xp"),
     ("win8.1", "win8.1"), ("win11", "win11"), ("win10", "win10"), ("win8", "win8"), ("win7", "win7"), ("winxp", "xp"),
+    ("win 8.1", "win8.1"), ("win 11", "win11"), ("win 10", "win10"), ("win 8", "win8"), ("win 7", "win7"), ("win xp", "xp"),
     ("server2016", "winserver2016"), ("server2019", "winserver2019"), ("server2022", "winserver2022"), ("server2025", "winserver2025"),
+    ("server 2016", "winserver2016"), ("server 2019", "winserver2019"), ("server 2022", "winserver2022"), ("server 2025", "winserver2025"),
     ("arm64-v8a", "arm64"), ("aarch64", "arm64"), ("arm64ec", "arm64ec"), ("arm64", "arm64"),
     ("armeabi-v7a", "arm"), ("armv7a", "arm"), ("armv8a", "arm64"), ("armv7", "arm"), ("arm32", "arm"),
     ("x86_64", "64"), ("x86-64", "64"), ("amd64", "64"), ("win64", "64"), ("64-bit", "64"), ("64 bit", "64"), ("64bit", "64"), ("64位", "64"), ("64 位", "64"), ("x64", "64"),
@@ -187,6 +189,24 @@ fn take_variants(text: &mut String) -> Vec<String> {
             }
         }
     }
+    // 独立词可位于版本号前后，也可只出现在安装说明。不要把 Product、HomeWise 拆开。
+    for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(word, "home" | "pro" | "professional" | "enterprise" | "education" | "standard" | "lite"
+            | "linux" | "arm") {
+            out.push(word.to_string());
+        }
+    }
+    // 语言包名称常带地区后缀。只读取独立的语言-地区标志。
+    for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let mut previous = "";
+        for piece in word.split('-') {
+            if matches!(previous, "zh" | "en" | "ja" | "ko" | "fr" | "de" | "es" | "ru" | "pt" | "it")
+                && piece.len() == 2 && piece.bytes().all(|b| b.is_ascii_alphabetic()) {
+                out.push(format!("{previous}-{piece}"));
+            }
+            previous = piece;
+        }
+    }
     out
 }
 
@@ -200,37 +220,52 @@ fn dotted(text: &str) -> String {
         .to_string()
 }
 
+const STAGES: [&str; 4] = ["alpha", "beta", "preview", "rc"];
+
+/// 预发布号可以有多段，各段分别比较，不能吞掉 2.1 中的 1 或 2.0 的 0。
+fn stage_label(text: &str) -> Option<(u8, Vec<u64>, String)> {
+    for (rank, label) in STAGES.iter().enumerate() {
+        let Some(rest) = text.strip_prefix(label) else { continue };
+        if rest.starts_with(|c: char| c.is_ascii_alphabetic()) { continue; }
+        let digits = rest.trim_start_matches(['.', '-', '_', ' '])
+            .split(|c: char| !c.is_ascii_digit() && c != '.').next()?.trim_end_matches('.');
+        let parts = digits.split('.').filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(u64::MAX)).collect();
+        let dot = if rest.starts_with('.') && !digits.is_empty() { "." } else { "" };
+        return Some((rank as u8, parts, format!("-{label}{dot}{digits}")));
+    }
+    None
+}
+
 /// 只认紧连版本的预发布标记，不把产品名称中的 beta 等字样当版本。
-fn preview(text: &str, version: &str) -> Option<(u8, u64, String)> {
+fn preview(text: &str, version: &str) -> Option<(u8, Vec<u64>, String)> {
     if version.is_empty() { return None; }
     let (head, tail) = text.split_once(version)?;
     let suffix = tail.trim_start_matches(['-', '_', ' ', '.']);
-    for (rank, label) in ["alpha", "beta", "preview", "rc"].iter().enumerate() {
-        let Some(rest) = suffix.strip_prefix(label) else { continue };
-        if rest.starts_with(|c: char| c.is_ascii_alphabetic()) { continue; }
-        let digits: String = rest.trim_start_matches(['.', '-', '_', ' ']).chars().take_while(char::is_ascii_digit).collect();
-        return Some((rank as u8, digits.parse().unwrap_or_default(), format!("-{label}{digits}")));
-    }
+    if let Some(stage) = stage_label(suffix) { return Some(stage); }
     let prefix = head.trim_end_matches(['-', '_', ' ', '.']);
     if prefix.len() != head.len() {
         let last = prefix.rsplit(['-', '_', ' ', '.']).next()?;
-        for (rank, label) in ["alpha", "beta", "preview", "rc"].iter().enumerate() {
-            if last == *label { return Some((rank as u8, 0, format!("-{label}"))); }
-        }
+        return stage_label(last);
     }
     None
 }
 
 /// 单段数字只在带明确预发布后缀时作为版本。普通文件名中的数字沿用原有规则。
 fn stage_base(text: &str) -> String {
-    let base = dotted(text);
-    if !base.is_empty() { return base; }
-    let Some(start) = text.find(|c: char| c.is_ascii_digit()) else { return base };
-    if start > 0 && !text[..start].ends_with(['-', '_', ' ']) { return base; }
-    let tail = &text[start..];
-    let n = tail.bytes().take_while(u8::is_ascii_digit).count();
-    let number = &tail[..n];
-    if preview(tail, number).is_some() { number.to_string() } else { base }
+    // 先定位阶段边界，再找基础版本。否则 1.2.3-beta.2.3.4 会取到后面的 2.3.4。
+    for label in STAGES {
+        for (at, _) in text.match_indices(label) {
+            if stage_label(&text[at..]).is_none() { continue; }
+            let head = text[..at].trim_end_matches(['-', '_', ' ', '.']);
+            let digits = head.rsplit(|c: char| !c.is_ascii_digit() && c != '.').next().unwrap_or("").trim_start_matches('.');
+            if digits.is_empty() || digits.contains("..") { continue; }
+            let prefix = head[..head.len() - digits.len()].trim_end_matches('v');
+            if digits.contains('.') || prefix.is_empty() || prefix.ends_with(['-', '_', ' ']) {
+                return digits.to_string();
+            }
+        }
+    }
+    dotted(text)
 }
 
 /// 阶段号不是修订号。1.2.3-beta2 的基础版本是 1.2.3，不能算作 1.2.3.2。
@@ -293,12 +328,6 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
     variants.extend(take_variants(&mut product_text));
     let mut about_text = w.about.to_lowercase();
     variants.extend(take_variants(&mut about_text));
-    // 文件名和说明都以同一个独立的版本名结尾时才采信，避免把产品名中的 Pro 当类别。
-    for edition in ["home", "pro"] {
-        if [&stem_text, &about_text].iter().all(|s| s.trim_end().rsplit(['-', '_', ' ']).next() == Some(edition)) {
-            variants.push(edition.to_string());
-        }
-    }
     variants.sort_unstable();
     variants.dedup();
     // 没写的多半就是 32 位；和别的写在一起的（x64_x86）是另一种
@@ -316,7 +345,7 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
     let titled = known(&bare_title(&product_text));
     let product = titled.clone().or_else(|| known(&bare_title(&about_text)));
     let installs = ["setup", "install", "安装"].iter().any(|s| lower.contains(s) || w.about.to_lowercase().contains(s) || w.product.to_lowercase().contains(s)) || family != "exe";
-    let title = dotted(&product_text);
+    let title = stage_base(&product_text);
     let from_name = stage_base(&stem_text);
     let digits = if !from_name.is_empty() && !from_name.contains('.') { numbers(&from_name) } else { numbers(&stem_text) };
     let inside = Some(w.version.replace(", ", ".")).filter(|v| numbers(v).iter().any(|n| *n > 0)).unwrap_or_default();
@@ -331,7 +360,7 @@ pub fn recognize(name: &str, written: Option<&Written>) -> Setup {
     for (source, number) in [(&lower_inside, stage_base(&lower_inside)), (&product_text, title.clone()), (&stem_text, from_name.clone())] {
         if numbers(&number) != base { continue; }
         if let Some((_, _, suffix)) = preview(source, &number) {
-            let preferred = dotted(&version);
+            let preferred = stage_base(&version.to_ascii_lowercase());
             version = if preferred.is_empty() { number } else { preferred } + &suffix;
             break;
         }
@@ -378,7 +407,7 @@ pub fn newer(a: &Setup, b: &Setup) -> Option<Ordering> {
     let (inside, name) = (differ(&a.inside, &b.inside), differ(&a.dotted, &b.dotted));
     let stage = |s: &Setup| {
         let version = s.version.to_ascii_lowercase();
-        preview(&version, &stage_base(&version)).map_or((u8::MAX, 0), |(rank, number, _)| (rank, number))
+        preview(&version, &stage_base(&version)).map_or((u8::MAX, Vec::new()), |(rank, number, _)| (rank, number))
     };
     match (inside, name) {
         (Some(x), Some(y)) if x != Ordering::Equal && y != Ordering::Equal => (x == y).then_some(x),
@@ -389,7 +418,7 @@ pub fn newer(a: &Setup, b: &Setup) -> Option<Ordering> {
             x.map_or(true, |x| x == Ordering::Equal).then(|| a.digits.cmp(&b.digits))
         }
         (None, None) if a.stem.is_some() && a.stem == b.stem && a.digits.len() == 1 && a.digits == b.digits
-            && [a, b].iter().any(|s| !s.version.contains('.') && stage(s).0 != u8::MAX) => Some(stage(a).cmp(&stage(b))),
+            && [a, b].iter().any(|s| stage(s).0 != u8::MAX) => Some(stage(a).cmp(&stage(b))),
         (x, y) => x.or(y).map(|order| order.then_with(|| stage(a).cmp(&stage(b)))),
     }
 }
@@ -471,7 +500,7 @@ fn manifest_attributes(xml: &[u8], arch: &mut BTreeSet<String>) -> Option<HashMa
         match reader.read_event().ok()? {
             Event::Start(e) | Event::Empty(e) => {
                 let name = e.local_name();
-                if !matches!(name.as_ref(), "Identity" | "Package" | "Resource" | "manifest") { continue; }
+                if !matches!(name.as_ref(), "Identity" | "Package" | "Resource" | "TargetDeviceFamily" | "manifest") { continue; }
                 let mut attrs = HashMap::new();
                 for attr in e.attributes() {
                     let attr = attr.ok()?;
@@ -481,6 +510,8 @@ fn manifest_attributes(xml: &[u8], arch: &mut BTreeSet<String>) -> Option<HashMa
                 if matches!(name.as_ref(), "Identity" | "manifest") {
                     if let Some(cpu) = attrs.get("ProcessorArchitecture") { arch.insert(cpu.to_ascii_lowercase()); }
                     identity = Some(attrs);
+                } else if name.as_ref() == "TargetDeviceFamily" {
+                    if let Some(family) = attrs.get("Name") { arch.insert(format!("device={}", family.to_ascii_lowercase())); }
                 } else if attrs.get("Type").is_some_and(|t| t == "application") {
                     if let Some(cpu) = attrs.get("Architecture") { arch.insert(cpu.to_ascii_lowercase()); }
                 } else if attrs.get("Type").is_some_and(|t| t == "resource") || name.as_ref() == "Resource" {
@@ -497,6 +528,64 @@ fn manifest_attributes(xml: &[u8], arch: &mut BTreeSet<String>) -> Option<HashMa
     }
 }
 
+fn apk_variants<R: Read + std::io::Seek>(zip: &mut zip::ZipArchive<R>, arch: &mut BTreeSet<String>) {
+    for p in zip.file_names().flatten() {
+        if let Some((abi, _)) = p.strip_prefix("lib/").and_then(|s| s.split_once('/')) {
+            arch.insert(abi.to_string());
+        }
+    }
+}
+
+const MAX_MANIFEST: u64 = 4 * 1024 * 1024;
+
+fn split_apk<R: Read + std::io::Seek>(reader: R, arch: &mut BTreeSet<String>) -> Option<()> {
+    let mut apk = zip::ZipArchive::new(reader).ok()?;
+    apk_variants(&mut apk, arch);
+    let mut bytes = Vec::new();
+    apk.by_name("AndroidManifest.xml").ok()?.take(MAX_MANIFEST + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MAX_MANIFEST as usize { return None; }
+    let mut attrs = if bytes.starts_with(&[0x03, 0x00]) {
+        android_attributes(&bytes)?
+    } else {
+        manifest_attributes(&bytes, arch)?
+    };
+    if let Some(split) = attrs.remove("split").filter(|v| !v.is_empty()) { arch.insert(split); }
+    Some(())
+}
+
+/// XAPK 可以只有 split_apks。另查包内实际文件名和可随机读取的 APK 清单，避免只认外层描述。
+fn split_variants<R: Read + std::io::Seek>(data: &serde_json::Value, zip: &mut zip::ZipArchive<R>, arch: &mut BTreeSet<String>) {
+    let mut add = |value: &str| {
+        let id = value.strip_suffix(".apk").unwrap_or(value);
+        if !id.is_empty() && id != "base" { arch.insert(id.to_string()); }
+    };
+    for value in data["split_configs"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+        add(value);
+    }
+    for part in data["split_apks"].as_array().into_iter().flatten() {
+        if let Some(id) = part["id"].as_str().or_else(|| part.as_str()).or_else(|| part["file"].as_str()) {
+            add(id);
+        }
+        if let Some(file) = part["file"].as_str().filter(|p| p.starts_with("config.")) { add(file); }
+    }
+    let names: Vec<_> = zip.file_names().flatten().filter(|p| p.ends_with(".apk")).map(|p| p.into_owned()).collect();
+    for name in names {
+        let stem = name.rsplit('/').next().unwrap().trim_end_matches(".apk");
+        if stem.starts_with("config.") { arch.insert(stem.to_string()); }
+        // 未压缩的内层 APK 可直接定位，压缩过的只读小型拆分包，不把整套应用展开到内存。
+        if let Ok(file) = zip.by_name_seek(&name) {
+            split_apk(file, arch);
+            continue;
+        }
+        let Ok(file) = zip.by_name(&name) else { continue };
+        if file.size() > MAX_MANIFEST { continue; }
+        let mut bytes = Vec::new();
+        if file.take(MAX_MANIFEST + 1).read_to_end(&mut bytes).is_ok() && bytes.len() <= MAX_MANIFEST as usize {
+            split_apk(std::io::Cursor::new(bytes), arch);
+        }
+    }
+}
+
 /// 只按名称读取包内清单。产品标识中的数字属于标识本身，不能像解析文件名那样去掉。
 pub(crate) fn package_info(file: &std::fs::File, extension: &str) -> Option<Setup> {
     let (manifest, family) = match extension {
@@ -508,15 +597,12 @@ pub(crate) fn package_info(file: &std::fs::File, extension: &str) -> Option<Setu
     };
     let mut zip = zip::ZipArchive::new(file).ok()?;
     let mut bytes = Vec::new();
-    const MAX: u64 = 4 * 1024 * 1024;
-    zip.by_name(manifest).ok()?.take(MAX + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > MAX as usize { return None; }
+    zip.by_name(manifest).ok()?.take(MAX_MANIFEST + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MAX_MANIFEST as usize { return None; }
     let mut arch = BTreeSet::new();
     let attrs = if family == "xapk" {
         let data: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        if let Some(configs) = data.get("split_configs").and_then(|v| v.as_array()) {
-            arch.extend(configs.iter().filter_map(|v| v.as_str()).map(str::to_owned));
-        }
+        split_variants(&data, &mut zip, &mut arch);
         [("package", "package_name"), ("versionName", "version_name"), ("versionCode", "version_code")].into_iter()
             .filter_map(|(k, key)| data.get(key).and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_u64().map(|n| n.to_string()))).map(|v| (k.to_string(), v)))
             .collect()
@@ -531,11 +617,7 @@ pub(crate) fn package_info(file: &std::fs::File, extension: &str) -> Option<Setu
     if name.is_empty() { return None; }
     if android {
         if !read("split").is_empty() { arch.insert(read("split").to_string()); }
-        for p in zip.file_names().flatten() {
-            if let Some((abi, _)) = p.strip_prefix("lib/").and_then(|s| s.split_once('/')) {
-                arch.insert(abi.to_string());
-            }
-        }
+        apk_variants(&mut zip, &mut arch);
     }
     let mut version = read(if android { "versionName" } else { "Version" });
     if version.is_empty() || version.starts_with('@') { version = read("versionCode"); }
@@ -695,6 +777,32 @@ mod tests {
     }
 
     #[test]
+    fn device_family_and_split_packages_affect_compatibility() {
+        use std::io::{Cursor, Write};
+        let windows = |family| {
+            let mut variants = BTreeSet::new();
+            let xml = format!(r#"<Package><Identity Name="Suite"/><Dependencies><TargetDeviceFamily Name="{family}"/></Dependencies></Package>"#);
+            manifest_attributes(xml.as_bytes(), &mut variants).unwrap();
+            variants
+        };
+        assert_ne!(windows("Windows.Desktop"), windows("Windows.Xbox"));
+        let archive = |name: &str, data: &[u8], method| {
+            let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            out.start_file(name, zip::write::SimpleFileOptions::default().compression_method(method)).unwrap();
+            out.write_all(data).unwrap();
+            out.finish().unwrap().into_inner()
+        };
+        for method in [zip::CompressionMethod::Stored, zip::CompressionMethod::Deflated] {
+            let inner = archive("AndroidManifest.xml", br#"<manifest split="config.arm64_v8a"/>"#, method);
+            let mut zip = zip::ZipArchive::new(Cursor::new(archive("data.apk", &inner, method))).unwrap();
+            let mut variants = BTreeSet::new();
+            let data = serde_json::json!({"split_apks": [{"id":"base"}, {"id":"config.zh"}, {"file":"config.x86_64.apk"}]});
+            split_variants(&data, &mut zip, &mut variants);
+            assert_eq!(variants, ["config.arm64_v8a", "config.x86_64", "config.zh"].map(String::from).into());
+        }
+    }
+
+    #[test]
     fn resource_stage_is_separate_from_the_release_version() {
         let setup = |file: &str, resource: &str| {
             recognize(&format!("GridDeskSetup-1.2.3{file}.exe"), Some(&w("GridDesk", "Setup", resource)))
@@ -714,6 +822,18 @@ mod tests {
         assert_eq!(newer(&rc, &stable), Some(Ordering::Less));
         assert_eq!(newer(&by_name("GridDeskSetup-2-beta5.exe"), &rc), Some(Ordering::Less));
         assert_eq!(newer(&by_name("GridDeskSetup-2.exe"), &by_name("GridDeskSetup-2 (1).exe")), None);
+        let stage = |version: &str| by_name(&format!("GridDeskSetup-{version}.exe"));
+        for suffix in ["-beta.2.3.4", "-alpha.4.5.6.7", "-rc.1.9"] {
+            let version = format!("1.2.3{suffix}");
+            let beta = stage(&version);
+            assert_eq!(beta.version, version);
+            assert_eq!(beta.dotted, [1, 2, 3]);
+            assert!(!other_major(&beta, &stage("1.2.3")));
+            assert_eq!(newer(&beta, &stage("1.2.3")), Some(Ordering::Less));
+            assert_eq!(newer(&setup("", &version), &setup("", "1.2.3")), Some(Ordering::Less));
+        }
+        assert_eq!(newer(&stage("1.2-beta.3.9"), &stage("1.2-beta.3.10")), Some(Ordering::Less));
+        assert_eq!(newer(&stage("v2-rc1"), &stage("v2")), Some(Ordering::Less));
     }
 
     #[test]
@@ -729,6 +849,13 @@ mod tests {
         let edition = |label| recognize(&format!("GridDeskSetup-1.2-{label}.exe"), Some(&w("GridDesk", &format!("Setup {label}"), "1.2")));
         assert!(!same(&edition("Home"), &edition("Pro")));
         assert!(same(&edition("HomeWise"), &edition("Product")));
+        let marked = |label| recognize(&format!("GridDeskSetup-{label}-1.2.exe"), Some(&w("GridDesk", &format!("Setup {label}"), "1.2")));
+        for (a, b) in [("Windows Server 2019", "Windows Server 2022"), ("Win 10", "Win 11"),
+            ("Home", "Pro"), ("Enterprise", "Home"), ("ARM", "x86"), ("Pro en-US", "Pro zh-CN")] {
+            assert!(!same(&marked(a), &marked(b)), "{a} {b}");
+        }
+        assert!(same(&marked("Windows Server 2019"), &marked("Server2019")));
+        assert!(same(&marked("Win 10"), &marked("Windows10")));
     }
 
     #[test]

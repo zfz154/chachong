@@ -99,10 +99,10 @@ fn run_args(args: &[OsString], ctl: &Control) -> Result<Output, VideoFail> {
     }
 }
 
-/// 首轨按双声道读取，保留差分摘要。左右反相时直接取左声道，避免把录音误作静音。
-pub fn sound(path: &str, ctl: &Control, feed: &mut dyn FnMut(&[u8])) -> Result<Option<crate::model::Hash>, VideoFail> {
+/// 指定音轨按双声道读取，保留差分摘要。左右反相时直接取左声道，避免把录音误作静音。
+pub fn sound(path: &str, track: u32, ctl: &Control, feed: &mut dyn FnMut(&[u8])) -> Result<Option<crate::model::Hash>, VideoFail> {
     // 声音比画面晚开始的，前面补上静音，时刻才对得上画面
-    let args = ["-map", "0:a:0?", "-af", "aresample=async=1:first_pts=0", "-ac", "2", "-ar", &crate::sound::RATE.to_string(), "-f", "s16le", "-"];
+    let args = ["-map", &format!("0:a:{track}?"), "-af", "aresample=async=1:first_pts=0", "-ac", "2", "-ar", &crate::sound::RATE.to_string(), "-f", "s16le", "-"];
     let mut pending = Vec::new();
     let mut side = blake3::Hasher::new();
     let mut spatial = false;
@@ -125,7 +125,7 @@ pub fn sound(path: &str, ctl: &Control, feed: &mut dyn FnMut(&[u8])) -> Result<O
         let mono = if m * 100 < d { &left } else { &mid };
         feed(&mono[..samples.len() / 2]);
     };
-    let (heard, _, complaint) = stream(path, true, &args, ctl, &mut |bytes| {
+    let (heard, _, complaint) = stream(path, &["-vn", "-sn"], &args, ctl, &mut |bytes| {
         pending.extend_from_slice(bytes);
         let full = pending.len() / 1024 * 1024;
         for chunk in pending[..full].chunks_exact(1024) { mix(chunk); }
@@ -140,12 +140,12 @@ pub fn sound(path: &str, ctl: &Control, feed: &mut dyn FnMut(&[u8])) -> Result<O
 }
 
 /// 边读边处理。返回是否有输出、是否正常退出、错误消息。
-fn stream(path: &str, audio_only: bool, args: &[&str], ctl: &Control, feed: &mut dyn FnMut(&[u8])) -> Result<(bool, bool, String), VideoFail> {
+fn stream(path: &str, before: &[&str], args: &[&str], ctl: &Control, feed: &mut dyn FnMut(&[u8])) -> Result<(bool, bool, String), VideoFail> {
     let tool = tool().ok_or(VideoFail::NoTool)?;
     let mut cmd = Command::new(tool);
     cmd
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-threads", "1", "-vn", "-dn"])
-        .args(if audio_only { &["-sn"][..] } else { &["-copyts", "-xerror"][..] })
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-protocol_whitelist", "file", "-threads", "1", "-dn"])
+        .args(before)
         .arg("-i")
         .arg(verbatim(path))
         .args(args);
@@ -213,17 +213,46 @@ fn pipe(cmd: &mut Command, ctl: &Control, feed: &mut dyn FnMut(&[u8])) -> Result
     })
 }
 
-/// 比对所有内嵌音轨、字幕轨的编码参数、数据包和时间戳。逐行汇总，不把长片的所有时间点留在内存里。
-pub(crate) fn check_tracks(path: &str, media: &mut Media, ctl: &Control) -> Result<(), VideoFail> {
+/// 解码顺序可能与显示顺序不同。用最大的 PTS 加该包的持续时间，不能用最后一个 DTS。
+#[derive(Default)]
+struct TrackEnd {
+    unit: f64,
+    seconds: f64,
+}
+
+impl TrackEnd {
+    fn packet(&mut self, line: &str, fallback: f64) -> Option<()> {
+        if line.starts_with("#tb ") {
+            let (num, den) = line.split_once(':')?.1.trim().split_once('/')?;
+            self.unit = num.parse::<f64>().ok()? / den.parse::<f64>().ok()?;
+        } else if !line.starts_with('#') {
+            let mut fields = line.split(',');
+            let pts = fields.nth(2)?.trim().parse::<i64>().ok()?;
+            let duration = fields.next()?.trim().parse::<i64>().ok()?;
+            let span = if duration > 0 { duration as f64 * self.unit } else { fallback };
+            self.seconds = self.seconds.max(pts as f64 * self.unit + span);
+        }
+        Some(())
+    }
+
+    fn end(&self) -> Option<f32> {
+        (self.seconds.is_finite() && self.seconds > 0.0).then_some(self.seconds as f32)
+    }
+}
+
+/// 核对所有内嵌音轨、字幕轨。一次流式读包，同时取首条画面和首条声音的实际结束时刻。
+fn check_tracks(path: &str, media: &mut Media, size: u64, ctl: &Control) -> Result<(), VideoFail> {
     let count = media.audio.len() + media.subtitles.len();
-    if count == 0 {
+    if count == 0 && media.video_tracks == 1 {
         return Ok(());
     }
-    let args = ["-map", "0:a?", "-map", "0:s?", "-c", "copy", "-f", "framehash", "-hash", "sha256", "-"];
+    let args = ["-map", "0:a?", "-map", "0:s?", "-map", "0:V:0", "-c", "copy", "-f", "framehash", "-hash", "sha256", "-"];
     let mut tracks = vec![(blake3::Hasher::new(), false); count];
+    let (mut picture, mut audio) = (TrackEnd::default(), TrackEnd::default());
+    let span = if media.fps > 0.0 { 1.0 / media.fps as f64 } else { 0.0 };
     let mut partial = Vec::new();
     let mut valid = true;
-    let result = stream(path, false, &args, ctl, &mut |data| {
+    let result = stream(path, &["-copyts", "-start_at_zero", "-xerror"], &args, ctl, &mut |data| {
         partial.extend_from_slice(data);
         let mut done = 0;
         for line in partial.split_inclusive(|c| *c == b'\n') {
@@ -236,7 +265,10 @@ pub(crate) fn check_tracks(path: &str, media: &mut Media, ctl: &Control) -> Resu
             let text = String::from_utf8_lossy(line);
             let index = if header { text.split_once(' ').filter(|(tag, _)| !tag.ends_with(':')).map_or("", |p| p.1) } else { &text };
             if let Ok(n) = index.split([',', ':']).next().unwrap_or("").trim().parse::<usize>() {
-                if let Some((hash, data_seen)) = tracks.get_mut(n) {
+                if n == count {
+                    picture.packet(&text, span);
+                } else if let Some((hash, data_seen)) = tracks.get_mut(n) {
+                    if n == 0 && !media.audio.is_empty() { audio.packet(&text, 0.0); }
                     hash.update(line);
                     *data_seen |= !header;
                 } else {
@@ -250,8 +282,26 @@ pub(crate) fn check_tracks(path: &str, media: &mut Media, ctl: &Control) -> Resu
     });
     match result {
         Err(VideoFail::Cancelled) => return Err(VideoFail::Cancelled),
-        Ok((true, true, err)) if valid && err.is_empty() && partial.is_empty() && tracks.iter().all(|(_, seen)| *seen) => {
-            media.track_hashes = tracks.into_iter().map(|(h, _)| h.finalize().to_hex().to_string()).collect();
+        Ok((true, true, err)) if valid && err.is_empty() && partial.is_empty() => {
+            if let Some(end) = picture.end() {
+                media.seconds = end;
+                media.kbps = size as f32 * 8.0 / end / 1000.0;
+                media.audio_seconds = audio.end();
+                if tracks.iter().all(|(_, seen)| *seen) {
+                    media.track_hashes = tracks.into_iter().map(|(h, _)| h.finalize().to_hex().to_string()).collect();
+                }
+                if media.audio_seconds.is_some_and(|s| s - end > 0.001) {
+                    // 直接解码尾段各声道，不能把左右声道相抵当成静音。
+                    let mut signal = false;
+                    let tail = stream(path, &["-vn", "-sn", "-ss", &format!("{end:.6}")],
+                        &["-map", "0:a:0", "-f", "s16le", "-"], ctl, &mut |data| signal |= data.iter().any(|&b| b != 0));
+                    match tail {
+                        Err(VideoFail::Cancelled) => return Err(VideoFail::Cancelled),
+                        Ok((true, true, err)) if err.is_empty() => media.tail_signal = Some(signal),
+                        _ => {}
+                    }
+                }
+            }
         }
         // 画面还可以比，但未核对完整的音轨和字幕禁止自动勾选。
         _ => {}
@@ -263,48 +313,35 @@ pub(crate) fn check_tracks(path: &str, media: &mut Media, ctl: &Control) -> Resu
 pub fn probe(path: &str, size: u64, ctl: &Control) -> Result<Media, VideoFail> {
     let output = run(path, &[], &[], ctl)?;
     let mut media = parse(&String::from_utf8_lossy(&output.err), size).ok_or(VideoFail::Unreadable)?;
-    // 备用音轨和字幕能把容器时长拉长。只走首条非封面视频流，按其末包时刻取样。
-    if media.audio.len() > 1 || !media.subtitles.is_empty() || media.video_tracks > 1 {
-        match run(path, &["-v", "error", "-nostats"], &["-map", "0:V:0", "-c", "copy", "-f", "null", "-", "-progress", "pipe:1"], ctl) {
-            Err(VideoFail::Cancelled) => return Err(VideoFail::Cancelled),
-            Ok(out) if out.success => {
-                let time = String::from_utf8_lossy(&out.out).lines().rev()
-                    .find_map(|s| s.strip_prefix("out_time_us=")?.parse::<u64>().ok());
-                if let Some(us) = time.filter(|&v| v > 0) {
-                    // 有 B 帧的流最后的解码时刻可能比显示时刻稍早。
-                    let end = us as f32 * 1e-6;
-                    if media.seconds - end > (2.0 / media.fps.max(1.0)).max(0.2) {
-                        media.seconds = end;
-                        media.kbps = size as f32 * 8.0 / end / 1000.0;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    check_tracks(path, &mut media, size, ctl)?;
     Ok(media)
 }
 
 /// 音乐的编码和码率。封面图不算在码率里
 pub fn probe_song(path: &str, size: u64, ctl: &Control) -> Result<Song, VideoFail> {
-    let output = run(path, &[], &[], ctl)?;
-    parse_song(&String::from_utf8_lossy(&output.err), size).ok_or(VideoFail::Unreadable)
+    probe_song_track(path, size, 0, ctl)
 }
 
-fn parse_song(text: &str, size: u64) -> Option<Song> {
+pub(crate) fn probe_song_track(path: &str, size: u64, track: u32, ctl: &Control) -> Result<Song, VideoFail> {
+    let output = run(path, &[], &[], ctl)?;
+    parse_song(&String::from_utf8_lossy(&output.err), size, track).ok_or(VideoFail::Unreadable)
+}
+
+fn parse_song(text: &str, size: u64, track: u32) -> Option<Song> {
     let lines = || text.lines().map(str::trim);
     let seconds = lines()
         .find_map(|l| l.strip_prefix("Duration: "))
         .and_then(|l| l.split(',').next()?.split(':').try_fold(0.0, |t, p| Some(t * 60.0 + p.trim().parse::<f32>().ok()?)))
         .unwrap_or(0.0);
-    let mut streams = lines().filter(|l| l.starts_with("Stream #")).filter_map(|l| l.split_once(": Audio: ").map(|(_, info)| info));
-    let stream = streams.next()?;
-    let tracks = 1 + streams.count() as u32;
+    let streams: Vec<_> = lines().filter(|l| l.starts_with("Stream #")).filter_map(|l| l.split_once(": Audio: ").map(|(_, info)| info)).collect();
+    let stream = streams.get(track as usize)?;
+    let tracks = streams.len() as u32;
+    let default_track = streams.iter().position(|s| s.contains("(default)")).map(|n| n as u32);
     let codec = stream.split([' ', ',']).next()?.to_string();
     let written = stream.split(',').find_map(|p| p.trim().split_once(" kb/s")?.0.parse::<f32>().ok());
     let kbps = written.unwrap_or(if seconds > 0.0 { size as f32 * 8.0 / seconds / 1000.0 } else { 0.0 });
     let lossless = codec.starts_with("pcm_") || codec.starts_with("dsd_") || ["flac", "alac", "ape", "wavpack", "tta", "tak", "wmalossless", "mlp", "truehd"].contains(&codec.as_str());
-    Some(Song { seconds, kbps, codec, lossless, tracks, side_signal: None })
+    Some(Song { seconds, kbps, codec, lossless, tracks, track, default_track, side_signal: None })
 }
 
 fn parse(text: &str, size: u64) -> Option<Media> {
@@ -315,6 +352,9 @@ fn parse(text: &str, size: u64) -> Option<Media> {
     let mut attachments = false;
     let mut chapters = false;
     let mut inside = false;
+    let mut titles = blake3::Hasher::new();
+    let mut playback = blake3::Hasher::new();
+    let mut track = 0u32;
     for line in text.lines().map(str::trim) {
         if let Some(rest) = line.strip_prefix("Duration: ") {
             let mut total = 0.0;
@@ -325,6 +365,14 @@ fn parse(text: &str, size: u64) -> Option<Media> {
         } else if line.starts_with("Chapter #") {
             chapters = true;
         } else if line.starts_with("Stream #") {
+            track += 1;
+            // 只取播放属性，不比较编码器的档次、声道布局等括号内容。
+            for flag in ["(default)", "(forced)", "(comment)", "(original)", "(dub)", "(lyrics)", "(karaoke)",
+                "(hearing impaired)", "(visual impaired)", "(clean effects)", "(captions)", "(descriptions)", "(dependent)"] {
+                // 单画面轨默认标志随封装格式而变，多画面轨本来就要人工确认。
+                if flag == "(default)" && line.contains(": Video: ") { continue; }
+                if line.contains(flag) { playback.update(&track.to_le_bytes()).update(flag.as_bytes()); }
+            }
             let language = |id: &str| {
                 id.rsplit_once('(').and_then(|(_, tag)| tag.strip_suffix(')')).unwrap_or("und").to_ascii_lowercase()
             };
@@ -341,6 +389,8 @@ fn parse(text: &str, size: u64) -> Option<Media> {
             if inside {
                 media = Some(parse_stream(line.split_once(": Video: ")?.1)?);
             }
+        } else if let Some((_, title)) = line.split_once(':').filter(|(key, _)| key.trim().eq_ignore_ascii_case("title")) {
+            titles.update(&track.to_le_bytes()).update(title.as_bytes());
         } else if inside && line.to_ascii_lowercase().contains("alpha_mode") && line.ends_with('1') {
             media.as_mut()?.video_alpha = true;
         } else if inside && line.contains("rotation of ") {
@@ -358,6 +408,8 @@ fn parse(text: &str, size: u64) -> Option<Media> {
     media.video_tracks = video_tracks;
     media.attachments = attachments;
     media.chapters = chapters;
+    if playback.count() > 0 { media.playback = Some(*playback.finalize().as_bytes()); }
+    if titles.count() > 0 { media.annotation = Some(*titles.finalize().as_bytes()); }
     media.seconds = seconds as f32;
     media.kbps = (size as f64 * 8.0 / seconds / 1000.0) as f32;
     Some(media)
@@ -365,6 +417,21 @@ fn parse(text: &str, size: u64) -> Option<Media> {
 
 fn parse_stream(text: &str) -> Option<Media> {
     let codec = text.split([' ', ',']).next()?.to_string();
+    // ffmpeg 把矩阵、原色、传递曲线写在像素格式后的括号里。普通 YUV 用有限范围，
+    // RGB 用全范围和单位矩阵，互转时这些标志会自然改变，不代表指定了另一种显示色彩。
+    let color_profile = text.match_indices('(').find_map(|(at, _)| {
+        let format = text[..at].rsplit(',').next()?.trim();
+        let rgb = ["gbr", "rgb", "bgr", "argb", "abgr"].iter().any(|p| format.starts_with(p));
+        if !rgb && !["yuv", "nv", "p01", "gray", "uyvy", "yuyv"].iter().any(|p| format.starts_with(p)) { return None; }
+        let colors = text[at+1..].split_once(')')?.0;
+        let tags: Vec<_> = colors.split(',').map(str::trim).filter(|v| match *v {
+            "tv" => rgb,
+            "pc" => !rgb,
+            "progressive" | "unknown" | "gbr/unknown/unknown" | "unknown/unknown/unknown" => false,
+            _ => !v.is_empty(),
+        }).collect();
+        (!tags.is_empty()).then(|| *blake3::hash(tags.join(",").as_bytes()).as_bytes())
+    });
     let words: Vec<&str> = text.split([' ', ',', '[', ']']).filter(|w| !w.is_empty()).collect();
     let (mut width, height) = words.iter().find_map(|w| {
         let (w, h) = w.split_once('x')?;
@@ -384,7 +451,7 @@ fn parse_stream(text: &str) -> Option<Media> {
     let fps = words.iter().position(|w| *w == "fps").and_then(|i| words[i.checked_sub(1)?].parse().ok()).unwrap_or(0.0);
     let video_alpha = words.iter().any(|s| ["yuva", "rgba", "argb", "bgra", "abgr", "gbrap", "ya8", "ya16", "ayuv", "vuya"]
         .iter().any(|prefix| s.starts_with(prefix)));
-    Some(Media { width, height, codec, fps, video_alpha, ..Default::default() })
+    Some(Media { width, height, codec, fps, video_alpha, color_profile, ..Default::default() })
 }
 
 /// 只给已通过抽样的候选补验。短片逐帧缩略，超出上限留给用户核对。
@@ -449,23 +516,25 @@ pub(crate) fn resized_intervals(paths: [&str; 2], (w, h): (u32, u32), overview: 
     for path in paths {
         cmd.args(["-protocol_whitelist", "file", "-threads", "1", "-an", "-sn", "-dn", "-i"]).arg(verbatim(path));
     }
-    let scale = format!("scale={w}:{h}:flags=area,format=gray,setsar=1,settb=1/25,setpts=N");
+    // 叠放后每个平面都是两幅画面上下相接。亮度保持全范围，等亮度的标记还要看两路色度。
+    let scale = format!("scale={w}:{h}:flags=area:out_range=full,format=yuv444p,setsar=1,settb=1/25,setpts=N");
     let graph = format!("[0:V:0]{scale}[a];[1:V:0]{scale}[b];[a][b]vstack=shortest=1[out]");
     cmd.args(["-filter_complex", &graph, "-map", "[out]", "-fps_mode", "passthrough", "-enc_time_base", "1/25",
         "-frames:v", "1801", "-threads", "1", "-f", "rawvideo", "-"]);
     let size = w as usize * h as usize;
-    let mut pending = Vec::with_capacity(2 * size + 65536);
+    let mut pending = Vec::with_capacity(6 * size + 65536);
     let mut n = 0;
     let mut mask = 0u8;
     let count = overview.frames.len();
     let (_, ok, err) = pipe(&mut cmd, ctl, &mut |data| {
         pending.extend_from_slice(data);
-        let full = pending.len() / (2 * size) * (2 * size);
-        for pair in pending[..full].chunks_exact(2 * size) {
+        let full = pending.len() / (6 * size) * (6 * size);
+        for frame in pending[..full].chunks_exact(6 * size) {
             if n < count {
                 let bit = 1 << (n * crate::look::MOMENTS / count);
                 // 运动边缘的重编码噪点比静态图片多，要求同一 16×16 小块内至少 20 个明显变化点。
-                if mask & bit == 0 && crate::similar::resized_change(&pair[..size], &pair[size..], w as usize, h as usize, 20) {
+                if mask & bit == 0 && frame.chunks_exact(2 * size).enumerate().any(|(channel, pair)|
+                    crate::similar::resized_change(&pair[..size], &pair[size..], w as usize, h as usize, 20, channel != 0)) {
                     mask |= bit;
                 }
             }
@@ -533,13 +602,24 @@ mod tests {
 
     #[test]
     fn song_info_is_understood() {
-        let song = |s: &str| parse_song(s, 4_000_000).unwrap();
+        let song = |s: &str| parse_song(s, 4_000_000, 0).unwrap();
         let s = song("Duration: 00:03:20.00, start: 0.0, bitrate: 330 kb/s\n  Stream #0:0: Audio: mp3 (mp3float), 44100 Hz, stereo, fltp, 320 kb/s\n  Stream #0:1: Video: png, rgb24, 600x600 (attached pic)");
-        assert_eq!(s, Song { seconds: 200.0, kbps: 320.0, codec: "mp3".into(), lossless: false, tracks: 1, side_signal: None });
+        assert_eq!(s, Song { seconds: 200.0, kbps: 320.0, codec: "mp3".into(), lossless: false, tracks: 1, ..Default::default() });
         let s = song("Duration: 00:03:20.00, bitrate: 160 kb/s\n  Stream #0:0: Audio: flac, 44100 Hz, stereo, s16");
         assert!(s.lossless && s.kbps == 160.0);
         assert!(song("Stream #0:0[0x1](und): Audio: pcm_s16le ([1][0][0][0] / 0x0001), 44100 Hz, mono, s16, 705 kb/s").lossless);
-        assert!(parse_song("Stream #0:0: Video: h264", 1).is_none());
+        assert!(parse_song("Stream #0:0: Video: h264", 1, 0).is_none());
+    }
+
+    #[test]
+    fn normal_pixel_conversion_preserves_the_display_settings_but_hdr_and_track_flags_do_not() {
+        let color = |format| parse_stream(&format!("hevc, {format}, 480x270, 10 fps")).unwrap().color_profile;
+        assert_eq!(color("yuv420p(progressive)"), color("gbrp(pc, gbr/unknown/unknown, progressive)"));
+        assert_ne!(color("yuv420p(tv, unknown/bt709/unknown)"), color("yuv420p(tv, unknown/bt2020/unknown)"));
+        assert_ne!(color("yuv420p(tv, unknown/unknown/bt709)"), color("yuv420p(tv, unknown/unknown/smpte2084)"));
+        let flags = |a, b| parse(&format!("Duration: 00:00:10.00,\nStream #0:0: Video: hevc, 480x270, 10 fps\nStream #0:1: Audio: flac {a}\nStream #0:2: Audio: flac {b}"), 1).unwrap().playback;
+        assert_ne!(flags("(default)", ""), flags("", "(default)"));
+        assert_ne!(flags("(default)", ""), flags("(comment)", ""));
     }
 
     #[test]

@@ -2,7 +2,9 @@
 
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -75,11 +77,12 @@ pub struct Ticks {
     #[serde(default)]
     pub setups: Option<Vec<u32>>,
     /// 手工取消勾选的编号。切换相似度时，暂时不显示的也要记住。
-    #[serde(default)]
-    pub kept: std::collections::HashMap<String, Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<std::collections::HashMap<String, Vec<u32>>>,
     /// 手动勾选与自动建议分别保存，优先目录改变时只恢复明确的选择。
-    #[serde(default)]
-    pub checked: std::collections::HashMap<String, Vec<u32>>,
+    /// 旧记录缺少映射时由界面按原勾选恢复，不能当作明确的空映射。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<std::collections::HashMap<String, Vec<u32>>>,
 }
 
 pub struct Store {
@@ -93,15 +96,29 @@ impl Store {
     }
 
     fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<(), String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = self.dir.join(name);
-        let temporary = self.dir.join(format!("{name}.tmp"));
         let write = || -> std::io::Result<()> {
-            let mut out = BufWriter::new(fs::File::create(&temporary)?);
-            serde_json::to_writer(&mut out, value)?;
-            out.flush()?;
-            out.get_ref().sync_all()?;
-            drop(out);
-            fs::rename(&temporary, &path)
+            // 旧的临时名可能是其他文件的硬链接。仅写入这一次独占新建的文件。
+            let (temporary, file) = loop {
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let tmp = self.dir.join(format!("{name}.{}-{id}.tmp", std::process::id()));
+                match fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&tmp) {
+                    Ok(f) => break (tmp, f),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            let saved = (|| {
+                let mut out = BufWriter::new(file);
+                serde_json::to_writer(&mut out, value)?;
+                out.flush()?;
+                out.get_ref().sync_all()?;
+                drop(out);
+                fs::rename(&temporary, &path)
+            })();
+            if saved.is_err() { let _ = fs::remove_file(temporary); }
+            saved
         };
         write().map_err(|e| format!("保存 {} 失败：{e}", path.display()))
     }
@@ -152,6 +169,24 @@ impl Store {
 
     pub fn save_ticks(&self, mode: Mode, ticks: &Ticks) -> Result<(), String> {
         self.save(&file_name("ticks", mode), ticks)
+    }
+
+    /// 重新扫描成功后才移开损坏的勾选。读取重试、切换模式、取消扫描都不改原件。
+    pub fn preserve_bad_ticks(&self, mode: Mode) -> Result<(), String> {
+        let name = file_name("ticks", mode);
+        let path = self.dir.join(&name);
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("读取勾选失败（{}）：{e}", path.display())),
+        };
+        match serde_json::from_reader::<_, Ticks>(BufReader::new(file)) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_io() => return Err(format!("读取勾选失败（{}）：{e}", path.display())),
+            Err(_) => {}
+        }
+        let backup = (0..).map(|n| self.dir.join(format!("{name}.{n}.bad"))).find(|p| !p.exists()).unwrap();
+        fs::rename(&path, backup).map_err(|e| format!("无法保留损坏的勾选文件（{}）：{e}", path.display()))
     }
 
     pub fn cache_path(&self) -> PathBuf {

@@ -124,6 +124,25 @@ fn resized_local_marks_and_nonvisual_jpeg_data_are_not_preselected() {
 }
 
 #[test]
+fn tiny_equal_luminance_marks_are_not_preselected_after_resizing() {
+    let lab = Lab::new("resized-colour");
+    let mut image = image::RgbImage::from_raw(1600, 1200, scene(8, 1600, 1200, 0.0)).unwrap();
+    for y in 368..480 {
+        for x in 600..800 { image.put_pixel(x, y, image::Rgb([232; 3])); }
+    }
+    for (path, size, rgb) in [("red.png", 3, [255, 0, 0]), ("green.png", 2, [0, 130, 0])] {
+        let mut copy = image::imageops::resize(&image, 800 * size, 600 * size, image::imageops::FilterType::Triangle);
+        for y in 200 * size..203 * size {
+            for x in 320 * size..323 * size { copy.put_pixel(x, y, image::Rgb(rgb)); }
+        }
+        copy.save(lab.path(path)).unwrap();
+    }
+    let snap = lab.scan(&["."]);
+    assert_ne!(snap.pairs[0].differing_frames, 0);
+    assert!(ticked(&view(&snap).images).is_empty());
+}
+
+#[test]
 fn low_contrast_strokes_survive_the_resized_image_check() {
     let lab = Lab::new("resized-glyph");
     let mut original = image::RgbImage::from_raw(1600, 1200, scene(8, 1600, 1200, 0.0)).unwrap();
@@ -433,6 +452,21 @@ fn recompressed_videos_are_found_and_deleted_safely() {
 }
 
 #[test]
+fn a_single_equal_luminance_colour_change_has_a_frame_warning() {
+    let lab = Lab::new("resized-colour-frame");
+    for (width, rgb) in [(960, "0xff0000"), (640, "0x008200")] {
+        let filter = format!("drawbox=x=168:y=124:w=160:h=160:color=white:t=fill,drawbox=x=192:y=144:w=8:h=8:color={rgb}:t=fill:enable='eq(n,10)',scale={width}:-1:flags=neighbor");
+        assert!(Command::new(video::tool().unwrap()).args([
+            "-nostdin", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i", "testsrc2=size=640x480:rate=5:duration=4",
+            "-vf", &filter, "-threads", "1", "-c:v", "ffv1", &lab.path(&format!("{width}.mkv")),
+        ]).status().unwrap().success());
+    }
+    let snap = lab.scan(&["."]);
+    assert_eq!(snap.pairs[0].differing_frames, 1 << 4);
+    assert!(ticked(&view(&snap).videos).is_empty());
+}
+
+#[test]
 fn resized_video_checks_strokes_between_sample_points() {
     let lab = Lab::new("resized-sign");
     for (n, width) in [960, 640].into_iter().enumerate() {
@@ -516,6 +550,7 @@ fn track_differences_require_review_and_video_hash_covers_unsampled_bytes() {
     for (name, tone, lang, sub, extra) in [
         ("原件/原片", 330, "eng", &first, false),
         ("同轨", 330, "eng", &first, false),
+        ("改标题", 330, "eng", &first, false),
         ("配音", 880, "eng", &first, false),
         ("语言", 330, "fra", &first, false),
         ("字幕", 330, "eng", &second, false),
@@ -530,18 +565,19 @@ fn track_differences_require_review_and_video_hash_covers_unsampled_bytes() {
         }
         let ok = ff.args(["-map", "2:s", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "15",
             "-c:a", "aac", "-c:s", "srt", "-metadata:s:a:0", &format!("language={lang}"), "-metadata:s:s:0",
-            "language=chi", "-metadata", &format!("title={name}"), &lab.path(&format!("{name}.mkv"))]).status().unwrap();
+            "language=chi", "-metadata", if name == "改标题" { "title=新版" } else { "title=原版" },
+            &lab.path(&format!("{name}.mkv"))]).status().unwrap();
         assert!(ok.success());
     }
     let mut snap = lab.scan(&["."]);
     let v = build(&snap, &Prefs { priority: vec![lab.path("原件")], ..Default::default() });
     assert_eq!(v.videos.len(), 1, "{:?}", snap.skips);
     let items = &v.videos[0].items;
-    assert_eq!(items.len(), 6);
+    assert_eq!(items.len(), 7);
     let item = |name: &str| items.iter().find(|i| i.name == name).unwrap();
     assert!(item("同轨.mkv").tick, "{items:?}");
     assert_eq!(ticked(&v.videos).len(), 1);
-    for (name, expected) in [("配音.mkv", "音轨内容"), ("语言.mkv", "音轨语言"), ("字幕.mkv", "字幕内容"), ("双音轨.mkv", "音轨数量")] {
+    for (name, expected) in [("改标题.mkv", "标题"), ("配音.mkv", "音轨内容"), ("语言.mkv", "音轨语言"), ("字幕.mkv", "字幕内容"), ("双音轨.mkv", "音轨数量")] {
         assert!(item(name).media_warning.as_deref().unwrap().contains(expected), "{:?}", item(name));
     }
 
