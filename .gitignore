@@ -1,0 +1,9 @@
+node_modules
+dist
+*.local
+*.log
+Thumbs.db
+Desktop.ini
+src-tauri/target
+src-tauri/gen/schemas
+/查重工具.exe

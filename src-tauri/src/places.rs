@@ -1,0 +1,285 @@
+//! 哪些文件夹不扫，哪些扫了但不自动勾选。
+
+use std::fs;
+
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
+    FOLDERID_PublicDesktop, FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+};
+
+use crate::model::Protect;
+use crate::winfs::{is_dir, is_drive_root, join, plain, verbatim};
+
+/// `path` 是否在 `folder` 里面（不含它自己），不区分大小写
+pub fn is_inside(path: &str, folder: &str) -> bool {
+    let path = path.trim_end_matches('\\').to_lowercase();
+    let folder = folder.trim_end_matches('\\').to_lowercase();
+    path.len() > folder.len() && path.starts_with(&folder) && path.as_bytes()[folder.len()] == b'\\'
+}
+
+pub fn same_path(a: &str, b: &str) -> bool {
+    a.trim_end_matches('\\').to_lowercase() == b.trim_end_matches('\\').to_lowercase()
+}
+
+fn system_root() -> String {
+    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())
+}
+
+/// Windows 自己的文件夹，永远不扫
+pub fn is_system_dir(path: &str) -> bool {
+    let root = system_root();
+    if same_path(path, &root) || is_inside(path, &root) {
+        return true;
+    }
+    // 其他盘上装着的另一套 Windows
+    let mut parts = path.splitn(3, '\\');
+    let (drive, first) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    drive.ends_with(':') && first.eq_ignore_ascii_case("windows") && is_dir(&format!(r"{drive}\{first}\System32"))
+}
+
+/// 用户设置里要跳过的文件夹，加上系统文件夹和各种回收站
+pub struct Exclusions {
+    folders: Vec<String>,
+}
+
+impl Exclusions {
+    pub fn new(folders: impl IntoIterator<Item = String>) -> Self {
+        Exclusions { folders: folders.into_iter().collect() }
+    }
+
+    /// 起点自身及其所有上级，也必须和遍历子目录时遵守相同的排除规则。
+    pub fn skips_root(&self, root: &str) -> bool {
+        if self.folders.iter().any(|p| same_path(root, p) || is_inside(root, p)) {
+            return true;
+        }
+        let mut at = root.trim_end_matches('\\');
+        while !is_drive_root(at) {
+            let Some((parent, name)) = at.rsplit_once('\\') else { break };
+            if self.skips_dir(parent, name) {
+                return true;
+            }
+            at = parent;
+        }
+        false
+    }
+
+    pub fn skips_dir(&self, parent: &str, name: &str) -> bool {
+        // 回收站要跳过：里面的文件随时会被清空，不能当成“还留着一份”
+        const ANYWHERE: [&str; 9] = [
+            "$recycle.bin",
+            "system volume information",
+            "#recycle",
+            "@recycle",
+            "@recently-snapshot",
+            "@eadir",
+            ".trash",
+            ".trashes",
+            ".recycle",
+        ];
+        const AT_ROOT: [&str; 7] =
+            ["$winreagent", "$sysreset", "$windows.~bt", "$windows.~ws", "config.msi", "recovery", "windows.old"];
+        let lower = name.to_lowercase();
+        if ANYWHERE.contains(&lower.as_str()) || lower.starts_with(".trash-") {
+            return true;
+        }
+        if is_drive_root(parent) && AT_ROOT.contains(&lower.as_str()) {
+            return true;
+        }
+        let path = join(parent, name);
+        is_system_dir(&path) || self.folders.iter().any(|f| same_path(&path, f) || is_inside(&path, f))
+    }
+
+    pub fn skips_file(&self, parent: &str, name: &str) -> bool {
+        const AT_ROOT: [&str; 5] =
+            ["pagefile.sys", "hiberfil.sys", "swapfile.sys", "dumpstack.log", "dumpstack.log.tmp"];
+        is_drive_root(parent) && AT_ROOT.contains(&name.to_lowercase().as_str())
+    }
+}
+
+/// 系统自动生成的小文件：不算重复，也不影响两个文件夹是否相同
+pub fn is_junk(name: &str) -> bool {
+    ["thumbs.db", "desktop.ini", ".ds_store"].contains(&name.to_lowercase().as_str())
+}
+
+pub fn extension(name: &str) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[dot + 1..].to_lowercase(),
+        _ => String::new(),
+    }
+}
+
+/// 双击会直接运行的文件：在本软件里不提供“打开”，只能定位
+pub fn is_executable(name: &str) -> bool {
+    [
+        "exe", "com", "bat", "cmd", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "msi", "msp", "msix", "appx",
+        "scr", "pif", "cpl", "reg", "lnk", "url", "jar", "py", "pyw", "application", "appref-ms", "chm",
+        "msixbundle", "appxbundle", "apk", "xapk",
+    ]
+    .contains(&extension(name).as_str())
+}
+
+/// 程序的零件（动态库等），有它就说明这个文件夹属于某个程序
+pub fn is_program_part(name: &str) -> bool {
+    ["dll", "pyd", "ocx", "sys", "drv", "so", "dylib", "node"].contains(&extension(name).as_str())
+}
+
+pub fn is_project_marker(name: &str) -> bool {
+    const NAMES: [&str; 19] = [
+        "package.json",
+        "cargo.toml",
+        "pyproject.toml",
+        "setup.py",
+        "requirements.txt",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "cmakelists.txt",
+        "makefile",
+        "composer.json",
+        "gemfile",
+        "pubspec.yaml",
+        ".git",
+        ".gitignore",
+        ".svn",
+        ".hg",
+        "project.godot",
+    ];
+    const EXTENSIONS: [&str; 8] = ["sln", "slnx", "csproj", "vbproj", "fsproj", "vcxproj", "xcodeproj", "uproject"];
+    NAMES.contains(&name.to_lowercase().as_str()) || EXTENSIONS.contains(&extension(name).as_str())
+}
+
+/// 光看名字就能认出来的程序、项目和软件数据文件夹
+pub fn protect_by_name(name: &str) -> Option<Protect> {
+    let lower = name.to_lowercase();
+    match lower.as_str() {
+        "program files" | "program files (x86)" | "windowsapps" | "_internal" | "site-packages" => {
+            Some(Protect::Program)
+        }
+        "node_modules" | "venv" | "__pycache__" | "bower_components" => Some(Protect::Project),
+        "programdata" | "appdata" | "application data" | "msocache" => Some(Protect::AppData),
+        _ if lower.starts_with('.') && lower.len() > 1 => Some(Protect::AppData),
+        _ => None,
+    }
+}
+
+/// 盘符根目录、下载、桌面这些公共位置：散落一个 dll 不代表整个位置都是程序
+pub struct SharedPlaces(Vec<String>);
+
+impl SharedPlaces {
+    pub fn load() -> Self {
+        let ids = [
+            &FOLDERID_Profile,
+            &FOLDERID_Desktop,
+            &FOLDERID_PublicDesktop,
+            &FOLDERID_Downloads,
+            &FOLDERID_Documents,
+            &FOLDERID_Pictures,
+            &FOLDERID_Videos,
+            &FOLDERID_Music,
+        ];
+        SharedPlaces(
+            ids.iter()
+                .filter_map(|id| unsafe {
+                    let raw = SHGetKnownFolderPath(*id, KF_FLAG_DEFAULT, None).ok()?;
+                    let path = raw.to_string().ok();
+                    CoTaskMemFree(Some(raw.0 as *const _));
+                    path
+                })
+                .collect(),
+        )
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        is_drive_root(path) || self.0.iter().any(|p| same_path(p, path))
+    }
+}
+
+/// 起点上面的各级文件夹如果是程序或项目，起点里的内容同样受保护
+pub fn protect_from_above(root: &str, shared: &SharedPlaces) -> Option<Protect> {
+    if let Some(found) = root.rsplit('\\').next().and_then(protect_by_name) {
+        return Some(found);
+    }
+    protect_parents(root, shared)
+}
+
+/// 文件本身不参与识别，复核它所在的目录及其上级。
+pub fn protect_parents(path: &str, shared: &SharedPlaces) -> Option<Protect> {
+    let mut at = path.to_string();
+    while let Some(cut) = at.trim_end_matches('\\').rfind('\\') {
+        at.truncate(cut);
+        if at.ends_with(':') {
+            at.push('\\');
+        }
+        if is_drive_root(&at) {
+            return None;
+        }
+        if let Some(found) = at.rsplit('\\').next().and_then(protect_by_name) {
+            return Some(found);
+        }
+        if shared.contains(&at) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(verbatim(&at)) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_program_part(&name) {
+                return Some(Protect::Program);
+            }
+            if is_project_marker(&name) {
+                return Some(Protect::Project);
+            }
+        }
+    }
+    None
+}
+
+/// 自己存数据的文件夹不扫（里面的数据库一直在变）
+pub fn own_folder(path: &std::path::Path) -> String {
+    plain(&path.to_string_lossy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inside_is_by_whole_folder_names() {
+        assert!(is_inside(r"D:\照片\2024", r"d:\照片"));
+        assert!(is_inside(r"D:\照片", r"D:\"));
+        assert!(!is_inside(r"D:\照片2", r"D:\照片"));
+        assert!(!is_inside(r"D:\", r"D:\"));
+        assert!(same_path(r"D:\A\", r"d:\a"));
+    }
+
+    #[test]
+    fn system_and_recycle_folders_are_skipped() {
+        let rules = Exclusions::new([r"D:\不要扫".to_string()]);
+        assert!(rules.skips_dir(r"C:\", "Windows"));
+        assert!(rules.skips_dir(r"D:\", "$RECYCLE.BIN"));
+        assert!(rules.skips_dir(r"\\nas\照片", "#recycle"));
+        assert!(rules.skips_dir(r"D:\", "不要扫"));
+        assert!(!rules.skips_dir(r"D:\照片", "Recovery"));
+        assert!(!rules.skips_dir(r"D:\照片", "Windows"));
+        assert!(rules.skips_file(r"C:\", "pagefile.sys") && !rules.skips_file(r"D:\a", "pagefile.sys"));
+    }
+
+    #[test]
+    fn program_and_project_folders_are_recognized() {
+        assert_eq!(protect_by_name("Program Files"), Some(Protect::Program));
+        assert_eq!(protect_by_name("node_modules"), Some(Protect::Project));
+        assert_eq!(protect_by_name(".vscode"), Some(Protect::AppData));
+        assert_eq!(protect_by_name("照片"), None);
+        assert!(is_project_marker("App.csproj") && is_project_marker("package.json") && !is_project_marker("a.jpg"));
+        assert!(is_program_part("Qt6Core.DLL") && !is_program_part("说明.txt"));
+        assert!(is_executable("安装.EXE") && !is_executable("旅行.mp4"));
+    }
+
+    #[test]
+    fn downloads_and_drive_roots_are_shared_places() {
+        let shared = SharedPlaces::load();
+        assert!(shared.contains(r"D:\"));
+        assert!(shared.0.len() >= 5, "常用文件夹没有全部取到");
+    }
+}

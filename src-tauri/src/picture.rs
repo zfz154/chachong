@@ -1,0 +1,510 @@
+//! 给界面看的图片预览。用 Windows 自带的图片解码，能打开哪些格式取决于电脑上装了什么。
+//! 只读文件，不经过资源管理器的缩略图缓存，所以不会在文件夹里留下东西。
+
+use std::io::Read;
+
+use image::{codecs::png::PngDecoder, imageops, AnimationDecoder};
+use windows::core::{w, GUID, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{E_INVALIDARG, GENERIC_READ};
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Variant::VT_UI2;
+use windows::Win32::UI::Shell::SHCreateMemStream;
+
+use crate::winfs::{open_for_scan, verbatim, ComThread, Reason};
+
+/// 再大的图片不预览，免得占满内存
+pub const LARGEST: u64 = 300 * 1024 * 1024;
+
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    /// 原图的宽和高（已经摆正）
+    pub full: (u32, u32),
+    /// 每个像素四个字节：红、绿、蓝、不透明度
+    pub pixels: Vec<u8>,
+}
+
+impl Picture {
+    /// 前 16 个字节是四个数：宽、高、原宽、原高，后面是像素
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + self.pixels.len());
+        for n in [self.width, self.height, self.full.0, self.full.1] {
+            out.extend(n.to_le_bytes());
+        }
+        out.extend(&self.pixels);
+        out
+    }
+}
+
+/// 读出图片，缩到长边不超过 `edge`，并按拍摄方向摆正
+pub fn load(path: &str, edge: u32) -> Result<Picture, String> {
+    load_frame(path, edge, 0)
+}
+
+pub fn load_frame(path: &str, edge: u32, frame: u32) -> Result<Picture, String> {
+    let mut file = open_for_scan(path).map_err(|e| Reason::of(&e).text().to_string())?;
+    let size = file.metadata().map_err(|e| Reason::of(&e).text().to_string())?.len();
+    if size > LARGEST {
+        return Err("图片太大，不预览".into());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.read_to_end(&mut bytes).map_err(|e| Reason::of(&e).text().to_string())?;
+    drop(file);
+    let png = png_info(&bytes);
+    if png.frames > 0 && !(png.cover && frame == 0) {
+        let at = frame - u32::from(png.cover);
+        return animation(std::io::Cursor::new(bytes)).and_then(|mut it| it.nth(at as usize)?.ok())
+            .map(|f| animation_picture(f, Size::Edge(edge.clamp(16, 4096))))
+            .ok_or_else(|| "无法读取 PNG 动画的这一帧".to_string());
+    }
+    let _com = ComThread::enter();
+    decode(&bytes, Size::Edge(edge.clamp(16, 4096)), frame).map(|(mut picture, _)| {
+        if let Some(gamma) = png.gamma {
+            let table: [u8; 256] = std::array::from_fn(|i| {
+                let v = (i as f64 / 255.0).powf(100_000.0 / gamma as f64);
+                let srgb = if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+                (srgb * 255.0).round() as u8
+            });
+            for p in picture.pixels.chunks_exact_mut(4) {
+                for c in &mut p[..3] { *c = table[*c as usize]; }
+            }
+        }
+        picture
+    }).map_err(|e| {
+        if cfg!(debug_assertions) {
+            eprintln!("{path}：{e}");
+        }
+        "Windows 打不开这张图片，没法预览".into()
+    })
+}
+
+#[derive(Default)]
+struct PngInfo {
+    frames: u32,
+    frame_ms: Vec<u32>,
+    loops: Option<u32>,
+    cover: bool,
+    profile: Option<crate::model::Hash>,
+    gamma: Option<u32>,
+}
+
+/// IDAT 在第一个 fcTL 之前时是独立的封面，不包含在 acTL 的帧数中。
+fn png_info(bytes: &[u8]) -> PngInfo {
+    let mut info = PngInfo::default();
+    let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else { return info };
+    let mut profile = blake3::Hasher::new();
+    let mut managed = false;
+    let mut standard_srgb = false;
+    let mut custom = false;
+    while rest.len() >= 12 {
+        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        if len > rest.len() - 12 { break; }
+        let data = &rest[8..8 + len];
+        match &rest[4..8] {
+            b"acTL" if len == 8 => {
+                info.frames = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                info.loops = Some(u32::from_be_bytes(data[4..8].try_into().unwrap()));
+            }
+            b"fcTL" if len == 26 => {
+                let num = u16::from_be_bytes([data[20], data[21]]) as u32;
+                let den = u16::from_be_bytes([data[22], data[23]]) as u32;
+                let den = if den == 0 { 100 } else { den };
+                info.frame_ms.push((1000 * num + den / 2) / den);
+            }
+            b"IDAT" if info.frames > 0 && info.frame_ms.is_empty() => {
+                info.cover = true;
+                info.frame_ms.push(0);
+            }
+            b"gAMA" | b"iCCP" | b"sRGB" | b"cHRM" | b"cICP" => {
+                profile.update(&rest[..len + 8]);
+                standard_srgb |= &rest[4..8] == b"sRGB" && data == [0];
+                custom |= matches!(&rest[4..8], b"iCCP" | b"cHRM" | b"cICP");
+                if &rest[4..8] == b"gAMA" && len == 4 {
+                    info.gamma = Some(u32::from_be_bytes(data.try_into().unwrap())).filter(|v| *v != 0);
+                }
+                managed |= matches!(&rest[4..8], b"iCCP" | b"sRGB");
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        rest = &rest[len + 12..];
+    }
+    // WIC 转出的普通 sRGB 图常同时标有标准 gamma，与默认 sRGB 显示一致。
+    let default_profile = standard_srgb && !custom && matches!(info.gamma, None | Some(45455));
+    if profile.count() > 0 && !default_profile { info.profile = Some(*profile.finalize().as_bytes()); }
+    if managed { info.gamma = None; }
+    info
+}
+
+fn animation(reader: impl std::io::BufRead + std::io::Seek + 'static) -> Option<image::Frames<'static>> {
+    Some(PngDecoder::new(reader).ok()?.apng().ok()?.into_frames())
+}
+
+fn animation_picture(frame: image::Frame, size: Size) -> Picture {
+    let source = frame.into_buffer();
+    let full = source.dimensions();
+    let (width, height) = size.dimensions(full.0, full.1);
+    let pixels = if (width, height) == full {
+        source.into_raw()
+    } else {
+        imageops::resize(&source, width, height, imageops::FilterType::Triangle).into_raw()
+    };
+    Picture { full, width, height, pixels }
+}
+
+pub(crate) struct ScanImage {
+    pub pixels: Vec<u8>,
+    pub full: (u32, u32),
+    pub frames: u32,
+    pub pixel_hash: Option<crate::model::Hash>,
+    pub alpha: Option<crate::model::Hash>,
+    pub frame_ms: Vec<u32>,
+    pub loops: Option<u32>,
+    pub cover: bool,
+    pub color_profile: Option<crate::model::Hash>,
+    pub flat_graphic: bool,
+}
+
+/// 只有完整像素一致才允许共用候选。单独比较透明度，防止白底缩略图掩盖差异。
+pub(crate) fn inspect(bytes: &[u8], side: u32) -> Option<ScanImage> {
+    let _com = ComThread::enter();
+    let png = png_info(bytes);
+    if png.frames > 0 {
+        let frames = png.frames.checked_add(u32::from(png.cover))?;
+        if frames as usize != png.frame_ms.len() { return None; }
+        let p = if png.cover {
+            decode(bytes, Size::Square(side), 0).ok()?.0
+        } else {
+            let first = animation(std::io::Cursor::new(bytes.to_vec()))?.next()?.ok()?;
+            animation_picture(first, Size::Square(side))
+        };
+        return Some(ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha: None,
+            frame_ms: png.frame_ms, loops: png.loops, cover: png.cover, color_profile: png.profile, flat_graphic: false });
+    }
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let (p, frames) = render(&factory, &decoder, Size::Square(side), 0).ok()?;
+        let frame_ms = if decoder.GetContainerFormat().ok()? == GUID_ContainerFormatGif && frames > 1 {
+            (0..frames).map(|i| gif_delay(&decoder, i)).collect()
+        } else { Vec::new() };
+        let mut result = ScanImage { pixels: white_back(&p), full: p.full, frames, pixel_hash: None, alpha: None,
+            frame_ms, loops: None, cover: false, color_profile: png.profile, flat_graphic: false };
+        if frames == 1 {
+            let frame = decoder.GetFrame(0).ok()?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h).ok()?;
+            let rgba = factory.CreateFormatConverter().ok()?;
+            rgba.Initialize(&frame, &GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            let mut pixels = blake3::Hasher::new();
+            let mut alpha = blake3::Hasher::new();
+            let mut transparent = false;
+            let mut tones = [0u32; 256];
+            if let Some(profile) = png.profile { pixels.update(&profile); }
+            pixels.update(&w.to_le_bytes()).update(&h.to_le_bytes()).update(&orientation(&frame).to_le_bytes());
+            // 分条读原尺寸，避免同时展开整张大图。
+            let stride = w.checked_mul(8)?;
+            let rows = (1_048_576 / stride).max(1).min(h);
+            let mut buffer = vec![0; stride as usize * rows as usize];
+            for y in (0..h).step_by(rows as usize) {
+                let count = rows.min(h - y);
+                let rect = WICRect { X: 0, Y: y as i32, Width: w as i32, Height: count as i32 };
+                let bytes = &mut buffer[..stride as usize * count as usize];
+                rgba.CopyPixels(&rect, stride, bytes).ok()?;
+                pixels.update(bytes);
+                for i in 0..bytes.len() / 8 {
+                    // 表格截图常有成片相同底色，金额或标记只占很小一块。
+                    tones[bytes[8 * i + 3] as usize] += 1;
+                    let a = u16::from_le_bytes([bytes[8 * i + 6], bytes[8 * i + 7]]);
+                    transparent |= a != u16::MAX;
+                    bytes[2 * i..2 * i + 2].copy_from_slice(&a.to_le_bytes());
+                }
+                alpha.update(&bytes[..bytes.len() / 4]);
+            }
+            result.pixel_hash = Some(*pixels.finalize().as_bytes());
+            result.alpha = transparent.then(|| *alpha.finalize().as_bytes());
+            result.flat_graphic = tones.into_iter().max()? as u64 * 100 > w as u64 * h as u64 * 40;
+        }
+        Some(result)
+    }
+}
+
+/// 比较画面用：拉伸成 side × side，透明的地方垫白底。返回每像素三个字节、原宽高和帧数
+pub fn square(bytes: &[u8], side: u32) -> Option<(Vec<u8>, (u32, u32), u32)> {
+    let _com = ComThread::enter();
+    let (picture, frames) = decode(bytes, Size::Square(side), 0).ok()?;
+    Some((white_back(&picture), picture.full, frames))
+}
+
+fn white_back(picture: &Picture) -> Vec<u8> {
+    let white = |c: u8, a: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32) + 127) / 255) as u8;
+    let pixels = picture.pixels.chunks_exact(4).flat_map(|p| [white(p[0], p[3]), white(p[1], p[3]), white(p[2], p[3])]);
+    pixels.collect()
+}
+
+#[derive(Clone, Copy)]
+enum Size {
+    /// 长边不超过这么多
+    Edge(u32),
+    /// 不管比例，拉伸成正方形
+    Square(u32),
+}
+
+impl Size {
+    fn dimensions(self, w: u32, h: u32) -> (u32, u32) {
+        match self {
+            Size::Edge(edge) => {
+                let scale = (edge as f64 / w.max(h) as f64).min(1.0);
+                let small = |n: u32| ((n as f64 * scale).round() as u32).max(1);
+                (small(w), small(h))
+            }
+            Size::Square(side) => (side, side),
+        }
+    }
+}
+
+/// 返回图片和它的帧数
+fn decode(bytes: &[u8], size: Size, index: u32) -> windows::core::Result<(Picture, u32)> {
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = SHCreateMemStream(Some(bytes)).ok_or_else(windows::core::Error::from_thread)?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        render(&factory, &decoder, size, index)
+    }
+}
+
+/// 多页文件逐页读，避免把整段动图或扫描件同时展开在内存里。
+pub(crate) enum Pages {
+    Wic { factory: IWICImagingFactory, decoder: IWICBitmapDecoder, _com: ComThread },
+    Gif { factory: IWICImagingFactory, decoder: IWICBitmapDecoder, canvas: GifCanvas, _com: ComThread },
+    Apng(image::Frames<'static>),
+}
+
+impl Pages {
+    pub fn open(path: &str, expected: u32, cover: bool) -> Option<Self> {
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(open_for_scan(path).ok()?);
+        if reader.fill_buf().ok()?.starts_with(b"\x89PNG\r\n\x1a\n") {
+            let mut frames = animation(reader)?;
+            if !cover { frames.next()?.ok()?; } // 封面参与候选时还没读动画第一帧
+            return Some(Self::Apng(frames));
+        }
+        let _com = ComThread::enter();
+        unsafe {
+            let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let filename = HSTRING::from(verbatim(path).as_os_str());
+            let decoder = factory.CreateDecoderFromFilename(&filename, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+            if decoder.GetFrameCount().ok()? != expected { return None; }
+            if decoder.GetContainerFormat().ok()? == GUID_ContainerFormatGif {
+                let mut canvas = GifCanvas::new(&factory, &decoder).ok()?;
+                canvas.draw(&factory, &decoder, 0, None).ok()?;
+                return Some(Self::Gif { factory, decoder, canvas, _com });
+            }
+            Some(Self::Wic { factory, decoder, _com })
+        }
+    }
+
+    pub fn square(&mut self, index: u32, side: u32) -> Option<(Vec<u8>, (u32, u32))> {
+        let image = match self {
+            Self::Wic { factory, decoder, .. } => render(factory, decoder, Size::Square(side), index).ok()?.0,
+            Self::Gif { factory, decoder, canvas, .. } => canvas.draw(factory, decoder, index, Some(Size::Square(side))).ok()??,
+            Self::Apng(frames) => animation_picture(frames.next()?.ok()?, Size::Square(side)),
+        };
+        Some((white_back(&image), image.full))
+    }
+}
+
+fn gif_field(reader: &IWICMetadataQueryReader, field: PCWSTR) -> Option<u32> {
+    let mut value = Default::default();
+    unsafe { reader.GetMetadataByName(field, &mut value).ok()?; }
+    u16::try_from(&value).ok().map(u32::from)
+}
+
+fn gif_delay(decoder: &IWICBitmapDecoder, index: u32) -> u32 {
+    let reader = unsafe { decoder.GetFrame(index).and_then(|f| f.GetMetadataQueryReader()) };
+    reader.ok().and_then(|r| gif_field(&r, w!("/grctlext/Delay"))).unwrap_or(0) * 10
+}
+
+/// GIF 的每帧可能只有变化的矩形。按逻辑画布叠加，显示后再执行处置指令。
+pub(crate) struct GifCanvas {
+    buffer: image::RgbaImage,
+    background: image::Rgba<u8>,
+}
+
+impl GifCanvas {
+    fn new(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder) -> windows::core::Result<Self> {
+        unsafe {
+            let meta = decoder.GetMetadataQueryReader()?;
+            let w = gif_field(&meta, w!("/logscrdesc/Width")).ok_or(E_INVALIDARG)?;
+            let h = gif_field(&meta, w!("/logscrdesc/Height")).ok_or(E_INVALIDARG)?;
+            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 24_000_000 { return Err(E_INVALIDARG.into()); }
+            let mut background = image::Rgba([0; 4]);
+            if let Some(i) = gif_field(&meta, w!("/logscrdesc/BackgroundColorIndex")) {
+                let palette = factory.CreatePalette()?;
+                let (mut colors, mut count) = ([0u32; 256], 0);
+                if decoder.CopyPalette(&palette).is_ok() && palette.GetColors(&mut colors, &mut count).is_ok() && i < count {
+                    let [_, r, g, b] = colors[i as usize].to_be_bytes();
+                    background = image::Rgba([r, g, b, 255]);
+                }
+            }
+            let first = decoder.GetFrame(0)?.GetMetadataQueryReader()?;
+            if gif_field(&first, w!("/grctlext/TransparencyFlag")).unwrap_or(0) != 0 {
+                background = image::Rgba([0; 4]);
+            }
+            Ok(Self { buffer: image::RgbaImage::from_pixel(w, h, background), background })
+        }
+    }
+
+    fn draw(&mut self, factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder, index: u32, size: Option<Size>) -> windows::core::Result<Option<Picture>> {
+        let frame = unsafe { decoder.GetFrame(index)? };
+        let meta = unsafe { frame.GetMetadataQueryReader()? };
+        let x = gif_field(&meta, w!("/imgdesc/Left")).ok_or(E_INVALIDARG)?;
+        let y = gif_field(&meta, w!("/imgdesc/Top")).ok_or(E_INVALIDARG)?;
+        let disposal = gif_field(&meta, w!("/grctlext/Disposal")).unwrap_or(0);
+        let (mut w, mut h) = (0, 0);
+        unsafe { frame.GetSize(&mut w, &mut h)?; }
+        let full = self.buffer.dimensions();
+        if x + w > full.0 || y + h > full.1 { return Err(E_INVALIDARG.into()); }
+        let raw = render_page(factory, decoder, Size::Edge(w.max(h)), index)?.0;
+        let restore = (disposal == 3).then(|| imageops::crop_imm(&self.buffer, x, y, w, h).to_image());
+        let rect = image::RgbaImage::from_raw(w, h, raw.pixels).ok_or(E_INVALIDARG)?;
+        imageops::overlay(&mut self.buffer, &rect, x.into(), y.into());
+        let shown = size.map(|size| {
+            let (width, height) = size.dimensions(full.0, full.1);
+            let pixels = if full == (width, height) { self.buffer.as_raw().clone() }
+                else { imageops::resize(&self.buffer, width, height, imageops::FilterType::Triangle).into_raw() };
+            Picture { width, height, full, pixels }
+        });
+        if let Some(prev) = restore {
+            imageops::replace(&mut self.buffer, &prev, x.into(), y.into());
+        } else if disposal == 2 {
+            for j in y..y+h {
+                for i in x..x+w { self.buffer.put_pixel(i, j, self.background); }
+            }
+        }
+        Ok(shown)
+    }
+}
+
+fn render(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder, size: Size, index: u32) -> windows::core::Result<(Picture, u32)> {
+    if unsafe { decoder.GetContainerFormat()? } == GUID_ContainerFormatGif {
+        let count = unsafe { decoder.GetFrameCount()? };
+        if index >= count { return Err(E_INVALIDARG.into()); }
+        let mut canvas = GifCanvas::new(factory, decoder)?;
+        for n in 0..index { canvas.draw(factory, decoder, n, None)?; }
+        let picture = canvas.draw(factory, decoder, index, Some(size))?.ok_or(E_INVALIDARG)?;
+        return Ok((picture, count));
+    }
+    render_page(factory, decoder, size, index)
+}
+
+fn render_page(factory: &IWICImagingFactory, decoder: &IWICBitmapDecoder, size: Size, index: u32) -> windows::core::Result<(Picture, u32)> {
+    unsafe {
+        let container: GUID = decoder.GetContainerFormat()?;
+        // 手机的 HEIC 里会附带别的小图，那不算帧。部分解码器会把越界索引静默指向首页。
+        let several = [GUID_ContainerFormatGif, GUID_ContainerFormatWebp, GUID_ContainerFormatTiff].contains(&container);
+        let frames = if several { decoder.GetFrameCount()?.max(1) } else { 1 };
+        if index >= frames {
+            return Err(E_INVALIDARG.into());
+        }
+        let frame = decoder.GetFrame(index)?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h)?;
+        let jpeg = container == GUID_ContainerFormatJpeg;
+        // HEIC 解码时已经摆正，再转一次反而歪了
+        let turn = if jpeg || container == GUID_ContainerFormatTiff { orientation(&frame) } else { 1 };
+
+        let (tw, th) = size.dimensions(w, h);
+        let shrink = |source: &IWICBitmapSource| -> windows::core::Result<IWICBitmapSource> {
+            let scaler = factory.CreateBitmapScaler()?;
+            scaler.Initialize(source, tw, th, WICBitmapInterpolationModeFant)?;
+            scaler.cast_source()
+        };
+        let recolor = |source: &IWICBitmapSource, format: &GUID| -> windows::core::Result<IWICBitmapSource> {
+            let converter = factory.CreateFormatConverter()?;
+            converter.Initialize(
+                source,
+                format,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            converter.cast_source()
+        };
+        let managed = || -> windows::core::Result<IWICBitmapSource> {
+            let mut contexts = [Some(factory.CreateColorContext()?)];
+            let mut count = 0;
+            frame.GetColorContexts(&mut contexts, &mut count)?;
+            let input = contexts[0].take().filter(|_| count == 1).ok_or(E_INVALIDARG)?;
+            let output = factory.CreateColorContext()?;
+            output.InitializeFromExifColorSpace(1)?;
+            let transform = factory.CreateColorTransformer()?;
+            transform.Initialize(&frame, &input, &output, &GUID_WICPixelFormat32bppRGBA)?;
+            transform.cast_source()
+        };
+        let frame = if container == GUID_ContainerFormatPng && matches!(size, Size::Edge(_)) {
+            managed().or_else(|_| frame.cast_source())?
+        } else { frame.cast_source()? };
+        // JPEG 先缩：解码器能直接按小尺寸解，快很多。别的格式先转成真彩色，带调色板或透明的图才缩得平滑
+        let shrunk =
+            if jpeg { shrink(&frame)? } else { shrink(&recolor(&frame, &GUID_WICPixelFormat32bppPBGRA)?)? };
+        // 缩放可能改变颜色的排列，所以最后总要转一次
+        let source = recolor(&shrunk, &GUID_WICPixelFormat32bppRGBA)?;
+        let mut pixels = vec![0u8; tw as usize * th as usize * 4];
+        source.CopyPixels(std::ptr::null(), tw * 4, &mut pixels)?;
+        let (pixels, width, height) = upright(pixels, tw, th, turn);
+        let full = if turn >= 5 { (h, w) } else { (w, h) };
+        Ok((Picture { width, height, full, pixels }, frames))
+    }
+}
+
+trait CastSource {
+    fn cast_source(&self) -> windows::core::Result<IWICBitmapSource>;
+}
+impl<T: windows::core::Interface> CastSource for T {
+    fn cast_source(&self) -> windows::core::Result<IWICBitmapSource> {
+        self.cast()
+    }
+}
+
+/// 相机记下的拍摄方向，1 到 8；没有就当 1（正的）
+fn orientation(frame: &IWICBitmapFrameDecode) -> u16 {
+    unsafe {
+        let mut value = Default::default();
+        let read = frame
+            .GetMetadataQueryReader()
+            .and_then(|reader| reader.GetMetadataByName(w!("System.Photo.Orientation"), &mut value));
+        if read.is_err() || value.vt() != VT_UI2 {
+            return 1;
+        }
+        u16::try_from(&value).ok().filter(|n| (1..=8).contains(n)).unwrap_or(1)
+    }
+}
+
+/// 按拍摄方向转正
+fn upright(pixels: Vec<u8>, w: u32, h: u32, turn: u16) -> (Vec<u8>, u32, u32) {
+    if turn <= 1 {
+        return (pixels, w, h);
+    }
+    let (nw, nh) = if turn >= 5 { (h, w) } else { (w, h) };
+    let mut out = Vec::with_capacity(pixels.len());
+    for y in 0..nh {
+        for x in 0..nw {
+            let (sx, sy) = match turn {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x),
+            };
+            let at = (sy as usize * w as usize + sx as usize) * 4;
+            out.extend(&pixels[at..at + 4]);
+        }
+    }
+    (out, nw, nh)
+}

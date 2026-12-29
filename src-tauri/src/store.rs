@@ -1,0 +1,178 @@
+//! 存盘：设置、上次的结果、勾选状态。都先写到旁边再换名，断电也不会留下半个文件。
+
+use std::fs;
+use std::io::{BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+use crate::model::{Mode, Snapshot, SNAPSHOT_VERSION};
+use crate::view::Level;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub mode: Mode,
+    pub roots: Vec<String>,
+    /// 对比的两个文件夹：前一个保留，后一个是要清理的
+    pub compare: [String; 2],
+    pub priority: Vec<String>,
+    pub exclude: Vec<String>,
+    /// 扫描时要不要找相似的图片、视频
+    pub images: bool,
+    pub videos: bool,
+    /// 看视频时要不要顺便找片段
+    pub clips: bool,
+    /// 要不要用 AI 找裁过、翻转、调过色的图片和视频
+    pub ai: bool,
+    /// 扫描时要不要比文档里的文字
+    pub docs: bool,
+    /// 要不要听音乐，找同一首歌的不同版本
+    pub songs: bool,
+    /// 要不要找同一个软件的新旧安装包
+    pub setups: bool,
+    pub level: Level,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            mode: Mode::Find,
+            roots: vec![],
+            compare: Default::default(),
+            priority: vec![],
+            exclude: vec![],
+            images: true,
+            videos: true,
+            clips: true,
+            ai: true,
+            docs: true,
+            songs: true,
+            setups: true,
+            level: Level::Normal,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Ticks {
+    /// 属于哪次扫描（完成时间），对不上就作废
+    pub finished: i64,
+    /// 几个列表的勾选互不影响。相似的几份空着，表示还没存过，用默认的
+    pub keys: Vec<u32>,
+    #[serde(default)]
+    pub images: Option<Vec<u32>>,
+    #[serde(default)]
+    pub videos: Option<Vec<u32>>,
+    #[serde(default)]
+    pub clips: Option<Vec<u32>>,
+    #[serde(default)]
+    pub ai: Option<Vec<u32>>,
+    #[serde(default)]
+    pub docs: Option<Vec<u32>>,
+    #[serde(default)]
+    pub songs: Option<Vec<u32>>,
+    #[serde(default)]
+    pub setups: Option<Vec<u32>>,
+    /// 手工取消勾选的编号。切换相似度时，暂时不显示的也要记住。
+    #[serde(default)]
+    pub kept: std::collections::HashMap<String, Vec<u32>>,
+    /// 手动勾选与自动建议分别保存，优先目录改变时只恢复明确的选择。
+    #[serde(default)]
+    pub checked: std::collections::HashMap<String, Vec<u32>>,
+}
+
+pub struct Store {
+    pub dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(dir: PathBuf) -> Result<Store, String> {
+        fs::create_dir_all(&dir).map_err(|e| format!("建不了数据文件夹 {}：{e}", dir.display()))?;
+        Ok(Store { dir })
+    }
+
+    fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<(), String> {
+        let path = self.dir.join(name);
+        let temporary = self.dir.join(format!("{name}.tmp"));
+        let write = || -> std::io::Result<()> {
+            let mut out = BufWriter::new(fs::File::create(&temporary)?);
+            serde_json::to_writer(&mut out, value)?;
+            out.flush()?;
+            out.get_ref().sync_all()?;
+            drop(out);
+            fs::rename(&temporary, &path)
+        };
+        write().map_err(|e| format!("保存 {} 失败：{e}", path.display()))
+    }
+
+    fn load<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
+        let path = self.dir.join(name);
+        let file = fs::File::open(&path).ok()?;
+        match serde_json::from_reader(BufReader::new(file)) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                // 读不懂的留个底，免得被新文件盖掉
+                let _ = fs::rename(&path, self.dir.join(format!("{name}.bad")));
+                None
+            }
+        }
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.load("settings.json").unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
+        self.save("settings.json", settings)
+    }
+
+    /// 查重和对比的结果各存各的，来回切换不会互相冲掉
+    pub fn snapshot(&self, mode: Mode) -> Option<Snapshot> {
+        self.load::<Snapshot>(&file_name("result", mode)).filter(|s| s.version == SNAPSHOT_VERSION && s.mode == mode)
+    }
+
+    pub fn save_snapshot(&self, snapshot: &Snapshot) -> Result<(), String> {
+        self.save(&file_name("result", snapshot.mode), snapshot)
+    }
+
+    pub fn ticks(&self, mode: Mode, finished: i64) -> Option<Ticks> {
+        self.load::<Ticks>(&file_name("ticks", mode)).filter(|t| t.finished == finished)
+    }
+
+    pub fn save_ticks(&self, mode: Mode, ticks: &Ticks) -> Result<(), String> {
+        self.save(&file_name("ticks", mode), ticks)
+    }
+
+    pub fn cache_path(&self) -> PathBuf {
+        self.dir.join("cache.db")
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.dir.join("删除记录.csv")
+    }
+
+    /// Excel 占用主表时会写入带日期的分表。重启后也打开最近写入的那份。
+    pub fn latest_log(&self) -> PathBuf {
+        let last = fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let stamp = name.strip_prefix("删除记录.")?.strip_suffix("csv")?;
+            if !stamp.is_empty() && !stamp.strip_suffix('.').is_some_and(|n|
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit() || b == b'-')) { return None; }
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() || meta.len() == 0 { return None; }
+            Some((meta.modified().ok()?, entry.path()))
+        }).max();
+        last.map_or_else(|| self.log_path(), |(_, path)| path)
+    }
+}
+
+fn file_name(what: &str, mode: Mode) -> String {
+    let mode = if mode == Mode::Find { "find" } else { "compare" };
+    format!("{what}-{mode}.json")
+}
+
+/// 数据放在哪：平时是系统给每个软件的数据文件夹，测试时可以用环境变量换地方
+pub fn data_dir(default: PathBuf) -> PathBuf {
+    std::env::var_os("CHACHONG_DATA_DIR").map_or(default, |d| Path::new(&d).to_path_buf())
+}

@@ -1,0 +1,238 @@
+// 删除的三步：确认 → 进行中 → 结果
+import { useState } from "react";
+import { stopJob, type Action, type Finished, type Plan, type Problem, type Result, type Status, type Tab } from "../lib/api.ts";
+import { count, duration, fullPath, size } from "../lib/format.ts";
+import type { PlannedItem } from "../lib/results.ts";
+import { Bar, fraction, useRemaining } from "./ScanPanel.tsx";
+import { Dialog } from "./ui.tsx";
+
+export const ACTION_NAMES: Record<Action, string> = { recycle: "移到回收站", delete: "永久删除" };
+
+const amount = (files: number) => `${count(files)} 个文件`;
+
+function Problems({ list, total }: { list: Problem[]; total: number }) {
+  return (
+    <ul className="problems">
+      {list.map((p, i) => (
+        <li key={i}>
+          <span className="reason">{p.reason}</span>
+          <span className="where">{p.path}</span>
+        </li>
+      ))}
+      {total > list.length && <li className="muted">还有 {count(total - list.length)} 个没列出来</li>}
+    </ul>
+  );
+}
+
+function PlannedFiles({ items, dirs, lastCopies }: { items: PlannedItem[]; dirs: string[]; lastCopies: number[] }) {
+  const last = new Set(lastCopies);
+  const [start, setStart] = useState(0);
+  const perPage = 50;
+  const end = Math.min(start + perPage, items.length);
+  const warnings = items.filter((item) => item.media_warning).length;
+  return (
+    <>
+      {last.size > 0 && (
+        <p className="callout bad">下方标出的 {count(last.size)} 份文件处理后，扫描范围内将不再有主内容完全相同的副本。请核对原件及备份。</p>
+      )}
+      {warnings > 0 && <p className="callout bad">有 {count(warnings)} 个文件存在媒体差异或未核对的内容，请查看清单中的提示。</p>}
+      <ul className="problems" aria-label="这次将处理的文件" key={start}>
+        {items.slice(start, end).map((item) => (
+          <li key={item.key}>
+            <span className="where"><b>处理 </b>{fullPath(dirs[item.dir], item.name)}</span>
+            {last.has(item.key) && <span className="own some">本次将处理此内容的全部副本</span>}
+            {item.keeper && <span className="where"><b className="own">保留 </b>{fullPath(dirs[item.keeper.dir], item.keeper.name)}</span>}
+            {item.media_warning && <span className="own some">{item.media_warning}</span>}
+          </li>
+        ))}
+      </ul>
+      {items.length > perPage && (
+        <div className="moment">
+          <button disabled={start === 0} onClick={() => setStart(start - perPage)}>上一页</button>
+          <span>第 {count(start + 1)}–{count(end)} 个，共 {count(items.length)} 个</span>
+          <button disabled={end === items.length} onClick={() => setStart(end)}>下一页</button>
+        </div>
+      )}
+    </>
+  );
+}
+
+export function Confirm({ plan, action, tab, losing, hidden, result, items, onCancel, onGo }: {
+  plan: Plan;
+  result: Result;
+  items: PlannedItem[];
+  action: Action;
+  tab: Tab;
+  /** 要删的文档或视频片段里，有几份的内容不能保证留下的里面都有 */
+  losing: number;
+  /** 勾了但被筛选挡住、这次不动的有几个 */
+  hidden: number;
+  onCancel: () => void;
+  onGo: () => void;
+}) {
+  const s = plan.summary;
+  const nothing = s.files === 0;
+  const forever = action === "delete";
+  const title = nothing ? "没有能处理的" : forever ? `永久删除 ${amount(s.files)}？` : `把 ${amount(s.files)}移到回收站？`;
+  return (
+    <Dialog
+      title={title}
+      size="wide"
+      onClose={onCancel}
+      actions={
+        nothing ? (
+          <button autoFocus onClick={onCancel}>
+            知道了
+          </button>
+        ) : (
+          <>
+            <button autoFocus onClick={onCancel}>
+              取消
+            </button>
+            <button className={forever ? "danger" : "primary"} onClick={onGo}>
+              {ACTION_NAMES[action]}
+            </button>
+          </>
+        )
+      }
+    >
+      {!nothing && (
+        <>
+          {forever && <p className="callout bad">永久删除后找不回来。</p>}
+          <table className="places">
+            <tbody>
+              {s.places.map((p) => (
+                <tr key={p.root}>
+                  <td>
+                    {p.root}
+                    {p.remote && <span className="muted">（网络盘）</span>}
+                  </td>
+                  <td>{count(p.files)} 个文件</td>
+                  <td>{size(p.bytes)}</td>
+                </tr>
+              ))}
+              {s.places.length > 1 && (
+                <tr className="sum">
+                  <td>合计</td>
+                  <td>{count(s.files)} 个文件</td>
+                  <td>{size(s.bytes)}</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+          {result.mode === "compare" && <p className="muted">只处理 B 侧列出的文件，A 侧全部保留。</p>}
+          <PlannedFiles items={items} dirs={result.dirs} lastCopies={plan.last_copies} />
+          {tab === "files" ? (
+            <p className="muted">动手前会把每一份和留下的那份从头到尾重新核对一遍，对不上的不删。大文件要等一会儿，中途可以停。</p>
+          ) : (
+            <>
+              {tab === "docs" && losing > 0 && (
+                <p className="callout bad">其中 {count(losing)} 个文档，不能保证它们的文字在留下的文档里都有，删了可能就没了。</p>
+              )}
+              {tab === "clips" && losing > 0 && (
+                <p className="callout bad">其中 {count(losing)} 个视频，留下的那份里没有它的全部内容，或者没有它清楚，删了就没了。</p>
+              )}
+              {tab === "clips" && losing === 0 && (
+                <p className="callout">片段与长视频的抽样画面相符。请另外核对字幕、配乐等细节。</p>
+              )}
+              {tab === "songs" && losing > 0 && (
+                <p className="callout bad">其中 {count(losing)} 个可能有未保留的音轨或片段、音质更好或录音不同，删了可能就没了。</p>
+              )}
+              {tab === "setups" && losing > 0 && (
+                <p className="callout bad">其中 {count(losing)} 个比留下的新、看不出新旧，或者主版本不同，不一定能互相替代。</p>
+              )}
+              {(tab === "songs" || tab === "setups") && losing === 0 && (
+                <p className="callout">
+                  {tab === "songs" ? "扫描时未发现明显缺失的录音片段。歌手、专辑这些信息没有比" : "扫描时保留版本更新或相同"}。
+                </p>
+              )}
+              {tab === "ai" && losing > 0 && (
+                <p className="callout bad">其中 {count(losing)} 个的画面比留下的那份更全，或者留下的那份没有和它直接比过，删了可能就没了。</p>
+              )}
+              {tab === "docs" ? (
+                <p className="callout">
+                  {losing === 0 && "在提取到的文字中，未发现待删文档独有的字词。"}图片、排版和批注没有比，请打开原件核对关键条款和金额。
+                </p>
+              ) : (tab === "images" || tab === "videos" || tab === "ai") && (
+                <p className="callout">这些只是看着像，和留下的那份内容并不相同{forever ? "" : "。删错了可以从回收站还原"}。</p>
+              )}
+              <p className="muted">只处理和保留文件直接比中的文件。动手前会重新核对两份的内容，文件缺失或变化时会跳过。</p>
+            </>
+          )}
+        </>
+      )}
+      {s.no_recycle > 0 && (
+        <p className="callout">有 {count(s.no_recycle)} 个文件在没有回收站的盘上（比如网络盘），这次不动。要删它们，请用“永久删除”。</p>
+      )}
+      {hidden > 0 && <p className="callout">另有 {count(hidden)} 个已勾选但未显示或仅供对照，本次不处理。</p>}
+      {plan.blocked_count > 0 && (
+        <>
+          <p className="callout">这 {count(plan.blocked_count)} 个不能删：</p>
+          <Problems list={s.blocked} total={plan.blocked_count} />
+        </>
+      )}
+    </Dialog>
+  );
+}
+
+export function Removing({ status }: { status: Status }) {
+  const progress = status.progress;
+  const remaining = useRemaining(progress);
+  return (
+    <Dialog
+      title={status.stopping ? "正在停下…" : "正在核对并删除…"}
+      actions={
+        <button disabled={status.stopping} onClick={() => stopJob()}>
+          停止
+        </button>
+      }
+    >
+      {progress && (
+        <>
+          <Bar value={fraction(progress)} />
+          <p>
+            第 {count(Math.min(progress.done + 1, progress.total))} / {count(progress.total)} 个，用时 {duration(progress.seconds)}
+            {remaining && `，还要${remaining}`}
+          </p>
+          <p className="current muted" title={progress.current}>
+            {progress.current || " "}
+          </p>
+        </>
+      )}
+    </Dialog>
+  );
+}
+
+export function Removed({ done, onClose, onLog }: { done: Extract<Finished, { kind: "removed" }>; onClose: () => void; onLog: () => void }) {
+  const some = done.files > 0;
+  return (
+    <Dialog
+      title={done.stopped ? "已经停下" : some ? "处理好了" : "没有删除"}
+      onClose={onClose}
+      size={done.problem_count > 0 ? "wide" : undefined}
+      actions={
+        <>
+          {some && <button onClick={onLog}>打开删除记录</button>}
+          <button className="primary" autoFocus onClick={onClose}>
+            好
+          </button>
+        </>
+      }
+    >
+      <p>
+        {some
+          ? `已${done.action === "recycle" ? "移到回收站" : "永久删除"} ${amount(done.files)}，共 ${size(done.bytes)}。`
+          : "没有文件被删除。"}
+        {done.stopped && "停下之后剩下的都没有动。"}
+      </p>
+      {some && done.action === "recycle" && <p className="muted">清空回收站后，空间才会真正腾出来。</p>}
+      {done.no_recycle > 0 && <p className="callout">有 {count(done.no_recycle)} 个文件在没有回收站的盘上，这次没动。</p>}
+      {done.problem_count > 0 && (
+        <>
+          <p className="callout">这 {count(done.problem_count)} 个没有删：</p>
+          <Problems list={done.problems} total={done.problem_count} />
+        </>
+      )}
+    </Dialog>
+  );
+}

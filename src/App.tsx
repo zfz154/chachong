@@ -1,0 +1,567 @@
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { save } from "@tauri-apps/plugin-dialog";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import * as api from "./lib/api.ts";
+import { samePath } from "./lib/format.ts";
+import * as r from "./lib/results.ts";
+import { Folders } from "./components/Folders.tsx";
+import type { ListActions } from "./components/GroupList.tsx";
+import { ACTION_NAMES, Confirm, Removed, Removing } from "./components/Remove.tsx";
+import { BottomBar, ResultsPane, Sidebar } from "./components/Results.tsx";
+import { ScanPanel } from "./components/ScanPanel.tsx";
+import { SettingsDialog } from "./components/SettingsDialog.tsx";
+import { Dialog, Icon, Toast, type Note } from "./components/ui.tsx";
+
+const IDLE: api.Status = { busy: null, paused: false, stopping: false, progress: null, finished: null, result_id: 0 };
+
+type Open =
+  | { kind: "settings" }
+  | { kind: "confirm"; action: api.Action; plan: api.Plan; tab: api.Tab; losing: number; hidden: number; result: api.Result; items: r.PlannedItem[] }
+  | { kind: "removed"; done: Extract<api.Finished, { kind: "removed" }> }
+  | { kind: "closing" };
+
+const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => samePath(x, b[i]));
+
+function sameScope(result: api.Result, settings: api.Settings) {
+  const paths = settings.mode === "find" ? settings.roots : settings.compare;
+  return result.mode === settings.mode && sameList(result.input_roots ?? result.roots, paths) && sameList(result.exclude ?? [], settings.exclude);
+}
+
+export default function App() {
+  const [settings, setSettings] = useState<api.Settings | null>(null);
+  const [result, setResult] = useState<api.Result | null>(null);
+  const [allTicks, setTicks] = useState<r.AllTicks>(r.NO_TICKS);
+  const [filter, setFilter] = useState<r.Filter>(r.NO_FILTER);
+  const [opened, setOpened] = useState<ReadonlySet<number>>(new Set());
+  const [status, setStatus] = useState<api.Status>(IDLE);
+  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const busy = loading || pending || saving || adding || status.busy !== null || status.finished !== null;
+  const [watching, setWatching] = useState(0);
+  const [open, setOpen] = useState<Open | null>(null);
+  const [note, setNote] = useState<Note | null>(null);
+  const [dropping, setDropping] = useState(false);
+
+  const say = useCallback((text: string, bad = false) => setNote({ text, bad }), []);
+  const fail = useCallback((e: unknown) => setNote({ text: String(e), bad: true }), []);
+
+  // 事件回调里要用到最新的值
+  const now = useRef({ settings, result, ticks: allTicks, status, busy, adding });
+  now.current = { settings, result, ticks: allTicks, status, busy, adding };
+
+  // ---------- 勾选的保存 ----------
+
+  const unsaved = useRef<number | null>(null);
+  const writing = useRef(Promise.resolve());
+  const flush = useCallback(async () => {
+    if (unsaved.current === null) return writing.current;
+    clearTimeout(unsaved.current);
+    unsaved.current = null;
+    const { result, ticks } = now.current;
+    if (result) {
+      const saved = r.toSave(result.finished, ticks);
+      writing.current = writing.current.catch(() => {}).then(() => api.saveTicks(saved));
+      await writing.current;
+    }
+  }, []);
+  const change = useCallback(
+    (next: r.AllTicks) => {
+      now.current.ticks = next;
+      setTicks(next);
+      if (unsaved.current !== null) clearTimeout(unsaved.current);
+      unsaved.current = window.setTimeout(() => void flush().catch(fail), 800);
+    },
+    [flush, fail],
+  );
+
+  // ---------- 取结果 ----------
+
+  const loadingId = useRef(0);
+  const load = useCallback(async () => {
+    const id = ++loadingId.current;
+    setLoading(true);
+    setOpen((old) => old?.kind === "confirm" ? null : old);
+    try {
+      const next = await api.getResult();
+      if (id !== loadingId.current) return;
+      const before = now.current;
+      const chosen = r.chooseTicks(before.result, before.ticks, next);
+      if (next && (before.result?.mode !== next.mode || before.result.finished !== next.finished)) {
+        setFilter(r.NO_FILTER);
+        setOpened(new Set());
+      }
+      now.current.result = next;
+      setResult(next);
+      change(chosen);
+    } catch (e) {
+      if (id !== loadingId.current) return;
+      setResult(null);
+      throw e;
+    } finally {
+      if (id === loadingId.current) setLoading(false);
+    }
+  }, [change]);
+
+  useEffect(() => {
+    api.getSettings().then(setSettings).catch(fail);
+    load().catch(fail);
+  }, [load, fail]);
+
+  // ---------- 任务进度 ----------
+
+  useEffect(() => {
+    let alive = true;
+    let timer = 0;
+    const look = async () => {
+      try {
+        const next = await api.jobStatus();
+        if (!alive) return;
+        setStatus(next);
+        if (next.busy) timer = window.setTimeout(look, 200);
+      } catch (e) {
+        if (alive) fail(e);
+      }
+    };
+    void look();
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [watching, fail]);
+
+  const finished = status.busy ? null : status.finished;
+  useEffect(() => {
+    if (!finished) return;
+    void api.dismissFinished();
+    setStatus((s) => ({ ...s, finished: null }));
+    switch (finished.kind) {
+      case "scanned":
+        load().catch(fail);
+        break;
+      case "scan_stopped":
+        say("已停下。下次扫描时会重新核对缓存。");
+        break;
+      case "removed":
+        load().catch(fail);
+        setOpen({ kind: "removed", done: finished });
+        break;
+      case "scan_failed":
+      case "remove_failed":
+        load().catch(fail);
+        fail(finished.message);
+    }
+  }, [finished, load, say, fail]);
+
+  // ---------- 设置和文件夹 ----------
+
+  const settingsWrites = useRef(Promise.resolve());
+  const update = useCallback(
+    async (next: api.Settings) => {
+      const before = now.current.settings;
+      now.current.settings = next;
+      setSettings(next);
+      setSaving(true);
+      const write = settingsWrites.current.catch(() => {}).then(async () => {
+        const switched = before?.mode !== next.mode;
+        const scopeChanged = switched || !sameList(next.roots, before.roots) || !sameList(next.exclude, before.exclude)
+          || (next.mode === "compare" && !sameList(next.compare, before.compare));
+        if (scopeChanged) await flush();
+        await api.saveSettings(next);
+        if (scopeChanged || before?.level !== next.level || JSON.stringify(before?.priority) !== JSON.stringify(next.priority)) await load();
+      });
+      settingsWrites.current = write;
+      try {
+        await write;
+        return settingsWrites.current === write;
+      } catch (e) {
+        if (settingsWrites.current === write) {
+          const current = await api.getSettings().catch(() => before);
+          now.current.settings = current;
+          setSettings(current);
+        }
+        fail(e);
+        return false;
+      } finally {
+        if (settingsWrites.current === write) setSaving(false);
+      }
+    },
+    [load, flush, fail],
+  );
+
+  // 校验和保存按拖入先后执行。等待慢目录时仍然接受下一批，但不能先按旧范围扫描。
+  const folderTasks = useRef(Promise.resolve());
+  const enqueueFolders = useCallback((task: () => Promise<void>) => {
+    setAdding(true);
+    const next = folderTasks.current.then(task).catch(fail);
+    folderTasks.current = next;
+    void next.finally(() => {
+      if (folderTasks.current === next) setAdding(false);
+    });
+  }, [fail]);
+
+  const addRoots = useCallback(
+    async (paths: string[]) => {
+      const added: string[] = [];
+      for (const input of paths) {
+        try {
+          added.push(await api.checkFolder(input));
+        } catch (e) {
+          fail(e);
+        }
+      }
+      if (!added.length) return;
+      const previous = now.current.settings!.roots;
+      // 只有实际目录互相包含才合并，显式选择的联接可能指向树外。
+      const roots = await api.checkFolders([...previous, ...added]);
+      if (sameList(roots, previous)) {
+        if (added.length === paths.length) say("这些文件夹已在扫描范围内");
+        return;
+      }
+      await update({ ...now.current.settings!, roots });
+    },
+    [update, say, fail],
+  );
+
+  const setSide = useCallback(
+    async (side: 0 | 1, input: string) => {
+      try {
+        const path = await api.checkFolder(input);
+        const compare = [...now.current.settings!.compare] as [string, string];
+        compare[side] = path;
+        await update({ ...now.current.settings!, compare });
+      } catch (e) {
+        fail(e);
+      }
+    },
+    [update, fail],
+  );
+
+  const addTo = useCallback(
+    async (list: "priority" | "exclude", paths: string[]) => {
+      const added: string[] = [];
+      for (const input of paths) {
+        try {
+          added.push(await api.checkFolder(input));
+        } catch (e) {
+          fail(e);
+        }
+      }
+      // 校验期间可能已经移除了旧的排除或优先项。
+      const current = now.current.settings!;
+      const next = [...current[list]];
+      for (const path of added) if (!next.some((x) => samePath(x, path))) next.push(path);
+      if (next.length !== current[list].length) await update({ ...current, [list]: next });
+    },
+    [update, fail],
+  );
+
+  const star = (path: string) => {
+    const priority = settings!.priority.filter((x) => !samePath(x, path));
+    if (priority.length === settings!.priority.length) priority.push(path);
+    void update({ ...settings!, priority });
+  };
+
+  // 从资源管理器拖文件夹进来
+  useEffect(() => {
+    const listening = getCurrentWebview().onDragDropEvent(({ payload }) => {
+      const { settings, busy, adding } = now.current;
+      const usable = settings !== null && (!busy || adding) && !document.querySelector("dialog[open]");
+      setDropping(usable && (payload.type === "enter" || payload.type === "over"));
+      if (!usable || payload.type !== "drop") return;
+      if (settings.mode === "find") {
+        enqueueFolders(() => addRoots(payload.paths));
+        return;
+      }
+      if (payload.paths.length >= 2) {
+        enqueueFolders(async () => {
+          // 一批拖入必须一起生效。任一目录无效时，两侧均保留原值。
+          try {
+            const compare: [string, string] = await Promise.all([
+              api.checkFolder(payload.paths[0]), api.checkFolder(payload.paths[1]),
+            ]);
+            await update({ ...now.current.settings!, compare });
+          } catch (e) {
+            fail(`本次拖入未生效，两侧目录均未更改。请核对路径。${e}`);
+          }
+        });
+        return;
+      }
+      // 拖到哪一格就放哪一格；拖在别处时，先填空着的
+      const x = payload.position.x / devicePixelRatio;
+      const y = payload.position.y / devicePixelRatio;
+      const over = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-side]")?.dataset.side;
+      enqueueFolders(() => {
+        const side = over !== undefined ? (Number(over) as 0 | 1) : now.current.settings!.compare[0] === "" ? 0 : 1;
+        return setSide(side, payload.paths[0]);
+      });
+    });
+    return () => void listening.then((stop) => stop());
+  }, [addRoots, setSide, enqueueFolders, update, fail]);
+
+  // ---------- 关窗口 ----------
+
+  useEffect(() => {
+    const listening = getCurrentWindow().onCloseRequested(async (event) => {
+      if (now.current.status.busy) {
+        event.preventDefault();
+        setOpen({ kind: "closing" });
+        return;
+      }
+      await flush().catch(() => {});
+    });
+    return () => void listening.then((stop) => stop());
+  }, [flush]);
+
+  const stopAndClose = async () => {
+    try {
+      await api.stopJob();
+      while ((await api.jobStatus()).busy) await new Promise((done) => setTimeout(done, 100));
+      await flush().catch(() => {});
+      await getCurrentWindow().destroy();
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  // ---------- 列表 ----------
+
+  // 目录和排除项都属于快照范围，重扫失败或取消也不能继续处理其他范围的旧清单。
+  const shown = result && settings && sameScope(result, settings) ? result : null;
+  const tab: api.Tab = filter.category === "skips" ? "files" : filter.category;
+  const ticks = allTicks[tab];
+  const filtered = useMemo(() => (shown ? r.visibleGroups(shown, filter) : []), [shown, filter]);
+  const rows = useMemo(() => r.toRows(filtered, opened), [filtered, opened]);
+  const groups = useMemo(() => r.listedGroups(filtered, rows), [filtered, rows]);
+  const tally = useMemo(() => r.tally(groups, ticks), [groups, ticks]);
+  const hidden = shown ? ticks.size - tally.keys.length : 0;
+  // 只改正在看的这个列表的勾选
+  const tick = useCallback((next: r.Ticks, keys: Iterable<number>, defaults = false) => {
+    change(r.editTicks(now.current.ticks, tab, next, keys, defaults));
+  }, [change, tab]);
+
+  const actions = useMemo<ListActions>(
+    () => ({
+      toggle: (group, key) => {
+        const next = r.toggle(group, now.current.ticks[tab], key, shown?.mode);
+        if (next) tick(next, [key]);
+        else say("这一组至少要留一份。想换一份留，先去掉那一份的勾，或者点它的“只留这份”");
+      },
+      keepOnly: (group, key) => tick(r.keepOnly(group, now.current.ticks[tab], key, shown?.mode), r.targetKeys(group)),
+      keepAll: (group) => tick(r.untick([group], now.current.ticks[tab]), r.targetKeys(group)),
+      open: (item) => void api.openItem(item.key).catch(fail),
+      reveal: (item) => void api.revealItem(item.key).catch(fail),
+      prefer: (path) => {
+        const settings = now.current.settings!;
+        const priority = [path, ...settings.priority.filter((x) => !samePath(x, path))];
+        void update({ ...settings, priority }).then((saved) => {
+          if (saved) say(`已优先保留 ${path}，手动勾选和取消的文件保持原选择`);
+        });
+      },
+      fail,
+      copy: (path) => void navigator.clipboard.writeText(path).then(() => say("已复制路径"), fail),
+    }),
+    [tick, tab, shown, update, say, fail],
+  );
+
+  // ---------- 动作 ----------
+
+  const start = async () => {
+    if (now.current.busy) return;
+    setPending(true);
+    try {
+      await flush();
+      await api.startScan();
+      setStatus({ ...IDLE, busy: "scan" });
+      setWatching((n) => n + 1);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const ask = async (action: api.Action) => {
+    if (!shown || now.current.busy || now.current.result !== shown || !sameScope(shown, now.current.settings!)) return;
+    setPending(true);
+    try {
+      const plan = await api.planRemove(tab, tally.keys, action, shown.id);
+      if (now.current.result !== shown || now.current.ticks !== allTicks) return;
+      const keys = new Set(plan.keys);
+      const items = r.plannedItems(groups, keys, plan.keepers);
+      if (items.length !== plan.summary.files || items.some((i) => !ticks.has(i.key) || (tab !== "files" && !i.keeper))) {
+        throw new Error("处理清单和当前勾选不一致，请重新确认");
+      }
+      setOpen({ kind: "confirm", action, plan, tab, losing: r.losing(tab, groups, keys, plan.keepers), hidden, result: shown, items });
+    } catch (e) {
+      fail(e);
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const go = async (plan: api.Plan) => {
+    if (!shown || now.current.busy || now.current.result !== shown || !sameScope(shown, now.current.settings!)) return;
+    setOpen(null);
+    setPending(true);
+    try {
+      await flush();
+      await api.startRemove(plan.token);
+      setStatus({ ...IDLE, busy: "remove" });
+      setWatching((n) => n + 1);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const exportTable = async () => {
+    const d = new Date();
+    const today = [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, "0")).join("-");
+    const path = await save({
+      title: "导出清单",
+      defaultPath: `重复文件清单 ${today}.xlsx`,
+      filters: [{ name: "Excel 表格", extensions: ["xlsx"] }],
+    });
+    if (!path) return;
+    try {
+      await api.exportResult(path, r.toSave(shown!.finished, allTicks));
+      const total = shown!.groups.length + shown!.images.length + shown!.videos.length + shown!.clips.length + shown!.ai.length + shown!.docs.length + shown!.songs.length + shown!.setups.length;
+      say(`已导出全部 ${total} 组到 ${path}`);
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  const showLog = () => void api.openLog().catch((e) => say(String(e)));
+
+  if (!settings) return note ? <Toast note={note} onClose={() => setNote(null)} /> : null;
+
+  const scanning = status.busy === "scan";
+  const exportOnly = filter.category === "skips" || !shown || !r.groupsOf(shown, tab).length;
+  return (
+    <div className="app">
+      <Folders
+        settings={settings}
+        busy={busy}
+        again={shown !== null}
+        dropping={dropping}
+        onMode={(mode) => {
+          setFilter(r.NO_FILTER);
+          void update({ ...settings, mode });
+        }}
+        onAdd={(paths) => enqueueFolders(() => addRoots(paths))}
+        onRemove={(path) => void update({ ...settings, roots: settings.roots.filter((x) => x !== path) })}
+        onStar={star}
+        onSide={(side, path) => enqueueFolders(() => setSide(side, path))}
+        onSwap={() => void update({ ...settings, compare: [settings.compare[1], settings.compare[0]] })}
+        onStart={() => void start()}
+      />
+      <div className="middle">
+        <Sidebar
+          result={shown}
+          category={filter.category}
+          onCategory={(category) => setFilter({ ...filter, category, kind: category === "files" ? filter.kind : "all" })}
+          onSettings={() => setOpen({ kind: "settings" })}
+          onLog={showLog}
+          locked={busy}
+        />
+        <main inert={busy && !scanning}>
+          {scanning ? (
+            <ScanPanel status={status} settings={settings} />
+          ) : loading || status.finished ? (
+            <div className="empty">正在更新结果…</div>
+          ) : shown ? (
+            <ResultsPane
+              result={shown}
+              settings={settings}
+              filter={filter}
+              onFilter={setFilter}
+              groups={groups}
+              rows={rows}
+              onExpand={(key) => setOpened(new Set(opened).add(key))}
+              ticks={ticks}
+              onDefaults={() => tick(r.applyDefaults(groups, ticks), groups.flatMap(r.targetKeys), true)}
+              onNone={() => tick(r.untick(groups, ticks), groups.flatMap(r.targetKeys))}
+              onSettings={(next) => void update(next)}
+              actions={actions}
+            />
+          ) : (
+            <Welcome settings={settings} />
+          )}
+        </main>
+      </div>
+      {shown && !busy && (!exportOnly || shown.stats.skipped > 0) && (
+        <BottomBar tally={tally} hidden={exportOnly ? 0 : hidden} onExport={() => void exportTable()}
+          onRemove={exportOnly ? undefined : (a) => void ask(a)} />
+      )}
+
+      {open?.kind === "settings" && (
+        <SettingsDialog
+          settings={settings}
+          onChange={(next) => void update(next)}
+          onAdd={(list, paths) => enqueueFolders(() => addTo(list, paths))}
+          onNote={say}
+          onClose={() => setOpen(null)}
+        />
+      )}
+      {open?.kind === "confirm" && shown === open.result && !busy && (
+        <Confirm {...open} onCancel={() => setOpen(null)} onGo={() => void go(open.plan)} />
+      )}
+      {status.busy === "remove" && open?.kind !== "closing" && <Removing status={status} />}
+      {open?.kind === "removed" && <Removed done={open.done} onClose={() => setOpen(null)} onLog={showLog} />}
+      {open?.kind === "closing" && (
+        <Dialog
+          title={status.busy === "remove" ? "正在删除，要停下并关闭吗？" : "正在扫描，要停下并关闭吗？"}
+          onClose={() => setOpen(null)}
+          actions={
+            <>
+              <button autoFocus onClick={() => setOpen(null)}>
+                接着做
+              </button>
+              <button className="primary" onClick={() => void stopAndClose()}>
+                停下并关闭
+              </button>
+            </>
+          }
+        >
+          <p>
+            {status.busy === "remove"
+              ? `处理完手上这一个就停，剩下的不会动。已经${ACTION_NAMES.recycle}或删掉的有记录可查。`
+              : "下次扫描时会重新核对缓存。"}
+          </p>
+        </Dialog>
+      )}
+      {note && <Toast note={note} onClose={() => setNote(null)} />}
+    </div>
+  );
+}
+
+function Welcome({ settings }: { settings: api.Settings }) {
+  const find = settings.mode === "find";
+  const ready = find ? settings.roots.length > 0 : settings.compare.every(Boolean);
+  return (
+    <div className="empty welcome">
+      <Icon name={find ? "files" : "swap"} size={44} />
+      <h1>{ready ? `点右上角的“开始${find ? "扫描" : "对比"}”` : find ? "把要查的文件夹拖进来" : "选好 A、B 两个文件夹"}</h1>
+      <p className="muted">
+        {find
+          ? "可以一次放几个文件夹或整个盘，它们之间的重复也会找出来。"
+          : "找出两边都有的文件，A 里的全部保留，只有 B 里的能勾选。只在一边有的不会列出来。"}
+      </p>
+      <ul>
+        <li>按文件主内容逐字节查重，和文件名无关。附加数据另行提示。</li>
+        {find && (settings.images || settings.videos || settings.docs || settings.songs || settings.setups) && (
+          <li>
+            还会找{[(settings.images || settings.videos || settings.docs) && "相似的"].filter(Boolean)}{[settings.images && "图片", settings.videos && (settings.clips ? "视频（包括剪出来的片段）" : "视频"), settings.docs && "文档", settings.songs && "同一首歌的不同版本", settings.setups && "软件的新旧安装包"].filter(Boolean).join("、")}{settings.ai && (settings.images || settings.videos) && "，并用 AI 找裁过、翻转、调过色的（只在本机算，不上传）"}，单独列出来。不想找可以在“设置”里关掉。
+          </li>
+        )}
+        <li>扫描只读取，不会改动文件。删除要你勾选并确认，动手前再核对一遍。</li>
+        <li>每组至少留一份。</li>
+      </ul>
+    </div>
+  );
+}

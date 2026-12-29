@@ -1,0 +1,72 @@
+[package]
+name = "chachong"
+version = "0.1.0"
+description = "查重工具：查找并清理重复文件"
+authors = ["chachong"]
+edition = "2021"
+
+[lib]
+name = "chachong_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rayon = "1"
+blake3 = "1"
+# WIC 只读 APNG 的首页，单独解动画帧
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+chrono = "0.4"
+rust_xlsxwriter = "0.107.0"
+encoding_rs = "0.8.44"
+chardetng = "1.0.0"
+quick-xml = "0.43.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+pdf_oxide = { version = "0.3.82", default-features = false, features = ["legacy-crypto"] }
+textdiff = { version = "2", package = "similar" }
+# 运行 AI 模型。只从程序旁边加载 onnxruntime.dll，不让它自己下载
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+
+# 与 tauri 用同一版 windows，避免重复编译
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Imaging",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_ApplicationInstallationAndServicing",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Power",
+  "Win32_System_Registry",
+  "Win32_System_SystemServices",
+  "Win32_System_Variant",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Shell_PropertiesSystem",
+] }
+
+# 自己的代码保留调试信息，依赖不留，省几个 GB 的硬盘
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.release]
+strip = true
+lto = "thin"
