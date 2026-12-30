@@ -335,9 +335,11 @@ pub(crate) fn find(
     ids.sort_by(|&a, &b| seconds(b).total_cmp(&seconds(a)).then(hash(a).cmp(&hash(b))));
     let mut found = Found { heard: ids.len() as u64, ..Default::default() };
     if ids.len() < 2 {
+        prog.omit(Phase::Sounds);
         return Ok(found);
     }
 
+    prog.prepare(Phase::Sounds);
     let mut sounds = cache.sounds(ids.iter().map(|&i| (list[i].path.as_str(), list[i].size, list[i].cache_stamp)), || ctl.is_cancelled());
     ctl.checkpoint()?;
     let todo: Vec<usize> = (0..ids.len()).filter(|&n| sounds[n].is_none()).collect();

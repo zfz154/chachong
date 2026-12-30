@@ -182,6 +182,10 @@ export interface Result {
 
 export interface Progress {
   phase: Phase;
+  step: Phase;
+  steps: Phase[] | null;
+  stage_seconds: number;
+  preparing: boolean;
   files_found: number;
   bytes_found: number;
   done: number;

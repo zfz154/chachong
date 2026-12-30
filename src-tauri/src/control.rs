@@ -1,6 +1,6 @@
 //! 长任务的暂停、继续、停止，以及进度计数。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -110,8 +110,16 @@ impl Phase {
     ];
 }
 
+struct Stage {
+    phase: Phase,
+    step: Phase,
+    started: f64,
+    steps: Option<Vec<Phase>>,
+    preparing: bool,
+}
+
 pub struct Progress {
-    phase: AtomicU8,
+    stage: Mutex<Stage>,
     pub files_found: AtomicU64,
     pub bytes_found: AtomicU64,
     pub done: AtomicU64,
@@ -125,7 +133,7 @@ pub struct Progress {
 impl Default for Progress {
     fn default() -> Self {
         Progress {
-            phase: AtomicU8::new(0),
+            stage: Mutex::new(Stage { phase: Phase::Listing, step: Phase::Listing, started: 0.0, steps: None, preparing: false }),
             files_found: AtomicU64::new(0),
             bytes_found: AtomicU64::new(0),
             done: AtomicU64::new(0),
@@ -141,6 +149,10 @@ impl Default for Progress {
 #[derive(Serialize, Clone, Debug)]
 pub struct ProgressView {
     pub phase: Phase,
+    pub step: Phase,
+    pub steps: Option<Vec<Phase>>,
+    pub preparing: bool,
+    pub stage_seconds: f64,
     pub files_found: u64,
     pub bytes_found: u64,
     pub done: u64,
@@ -152,12 +164,36 @@ pub struct ProgressView {
 }
 
 impl Progress {
+    pub fn plan(&self, steps: Vec<Phase>) {
+        self.stage.lock().unwrap_or_else(|e| e.into_inner()).steps = Some(steps);
+    }
+
+    pub fn omit(&self, phase: Phase) {
+        if let Some(steps) = &mut self.stage.lock().unwrap_or_else(|e| e.into_inner()).steps {
+            steps.retain(|&p| p != phase);
+        }
+    }
+
+    pub fn prepare(&self, phase: Phase) {
+        self.begin(phase, 0, 0, true);
+    }
+
     pub fn start(&self, phase: Phase, total: u64, total_bytes: u64) {
+        self.begin(phase, total, total_bytes, false);
+    }
+
+    fn begin(&self, phase: Phase, total: u64, total_bytes: u64, preparing: bool) {
+        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(phase, Phase::Matching | Phase::Ai) {
+            stage.step = phase;
+        }
+        stage.started = self.seconds();
+        stage.preparing = preparing;
+        stage.phase = Phase::ALL[phase as usize];
         self.done.store(0, Relaxed);
         self.done_bytes.store(0, Relaxed);
         self.total.store(total, Relaxed);
         self.total_bytes.store(total_bytes, Relaxed);
-        self.phase.store(phase as u8, Relaxed);
         self.set_current("");
     }
 
@@ -187,8 +223,14 @@ impl Progress {
     }
 
     pub fn view(&self) -> ProgressView {
+        let stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let seconds = self.seconds();
         ProgressView {
-            phase: Phase::ALL[self.phase.load(Relaxed) as usize],
+            phase: stage.phase,
+            step: stage.step,
+            steps: stage.steps.clone(),
+            preparing: stage.preparing,
+            stage_seconds: (seconds - stage.started).max(0.0),
             files_found: self.files_found.load(Relaxed),
             bytes_found: self.bytes_found.load(Relaxed),
             done: self.done.load(Relaxed),
@@ -196,7 +238,7 @@ impl Progress {
             done_bytes: self.done_bytes.load(Relaxed),
             total_bytes: self.total_bytes.load(Relaxed),
             current: self.current.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-            seconds: self.seconds(),
+            seconds,
         }
     }
 }
@@ -204,6 +246,30 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matching_keeps_the_right_step_and_resets_its_clock() {
+        let p = Progress::default();
+        p.prepare(Phase::Documents);
+        assert!(p.view().preparing);
+        p.start(Phase::Documents, 3, 120);
+        p.done.store(2, Relaxed);
+        p.done_bytes.store(99, Relaxed);
+        p.set_current("sample");
+        std::thread::sleep(Duration::from_millis(10));
+        p.start(Phase::Matching, 1, 0);
+        let v = p.view();
+        assert_eq!(v.step, Phase::Documents);
+        assert_eq!((v.done, v.done_bytes, v.total, v.total_bytes), (0, 0, 1, 0));
+        assert!(v.current.is_empty() && !v.preparing && v.stage_seconds < v.seconds);
+        p.start(Phase::Videos, 4, 0);
+        p.start(Phase::Ai, 1, 0);
+        p.start(Phase::Matching, 0, 0);
+        assert_eq!(p.view().step, Phase::Videos);
+        p.start(Phase::Sounds, 2, 0);
+        p.start(Phase::Matching, 1, 0);
+        assert_eq!(p.view().step, Phase::Sounds);
+    }
 
     #[test]
     fn every_phase_reaches_the_screen() {

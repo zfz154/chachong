@@ -143,6 +143,28 @@ fn writable_handles_prevent_reusing_the_old_cache() {
 }
 
 #[test]
+fn phase_list_only_contains_enabled_and_eligible_inputs() {
+    use chachong_lib::control::Phase::*;
+    let lab = Lab::new("phase-list");
+    lab.write("root/readme.txt", "技术文件".repeat(80).as_bytes());
+    lab.write("root/empty.exe", b"");
+    lab.write("root/.cache/unused.jpg", b"cache");
+    let mut req = Request { roots: vec![lab.path("root")], mode: Mode::Find, exclude: vec![],
+        images: true, videos: true, ai: true, docs: true, setups: true, songs: true, clips: true };
+    let run = |r: &Request| {
+        let p = Progress::default();
+        let s = scan(r, &memory(), &Control::default(), &p).unwrap();
+        assert_eq!(s.stats.skipped, 0);
+        p.view().steps.unwrap()
+    };
+    assert_eq!(run(&req), [Listing, Documents, Grouping]);
+    req.docs = false;
+    assert_eq!(run(&req), [Listing, Grouping]);
+    lab.write("root/other.dat", b"cache");
+    assert_eq!(run(&req), [Listing, Sampling, Grouping]);
+}
+
+#[test]
 fn selected_root_preserves_trailing_dot_and_space() {
     let lab = Lab::new("literal-roots");
     lab.write("A/original.dat", b"data");

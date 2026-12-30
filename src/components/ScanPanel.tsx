@@ -1,4 +1,3 @@
-import { useRef } from "react";
 import { pauseJob, stopJob, type Phase, type Progress, type Settings, type Status } from "../lib/api.ts";
 import { count, duration, roughly, size } from "../lib/format.ts";
 
@@ -22,17 +21,13 @@ const optional = (phase: Phase): phase is keyof typeof OPTIONAL => phase in OPTI
 
 /** 按这一阶段的平均速度估算还要多久；刚开始时估不准，先不说 */
 export function useRemaining(progress: Progress | null): string | null {
-  const start = useRef({ phase: "", seconds: 0 });
   if (!progress) return null;
-  if (start.current.phase !== progress.phase) {
-    start.current = { phase: progress.phase, seconds: progress.seconds };
-  }
-  const spent = progress.seconds - start.current.seconds;
-  // 看画面时按个数算，别的按字节算
+  const spent = progress.stage_seconds;
   const [done, total] = progress.total_bytes > 0 ? [progress.done_bytes, progress.total_bytes] : [progress.done, progress.total];
-  if (spent < 4 || done === 0 || total === 0) return null;
+  if (spent < 4 || done === 0 || total === 0 || done >= total ||
+      (progress.phase !== "removing" && progress.done < Math.min(5, progress.total))) return null;
   const left = ((total - done) * spent) / done;
-  return left > 1 ? roughly(left) : null;
+  return left > 1 ? (left < 60 ? `约 ${Math.ceil(left)} 秒` : roughly(left)) : null;
 }
 
 export function fraction(p: Progress): number | null {
@@ -56,21 +51,22 @@ export function Bar({ value }: { value: number | null }) {
 export function ScanPanel({ status, settings }: { status: Status; settings: Settings }) {
   const progress = status.progress;
   const remaining = useRemaining(progress);
-  // “细比”和“AI 看”跟在看图片、看视频后面各有一次，算在刚看完的那一步里
-  const looking = useRef<Phase>("images");
   if (!progress) return null;
-  if (optional(progress.phase)) looking.current = progress.phase;
-  const phase = progress.phase === "matching" || progress.phase === "ai" ? looking.current : progress.phase;
+  const phase = progress.step;
   const steps = STEPS.filter(
-    (s) => !optional(s.phase) || (settings.mode === "find" && settings[OPTIONAL[s.phase]] && (s.phase !== "sounds" || settings.videos)),
+    (s) => progress.steps ? progress.steps.includes(s.phase) : !optional(s.phase) || (settings.mode === "find" && settings[OPTIONAL[s.phase]] && (s.phase !== "sounds" || settings.videos)),
   );
   const at = steps.findIndex((s) => s.phase === phase);
   const value = fraction(progress);
+  const title = progress.preparing ? `正在准备${steps[at]?.name ?? "扫描"}`
+    : progress.phase === "matching" ? (progress.total ? "正在细比相似的" : "正在筛选候选文件")
+    : progress.phase === "ai" ? `AI 正在看${phase === "images" ? "图片" : "视频"}`
+    : steps[at]?.now ?? "正在准备";
   return (
     <section className="scan" aria-live="off">
       <h1>
-        {status.stopping ? "正在停下…" : status.paused ? "已暂停" : `${progress.phase === "matching" ? "正在细比相似的" : progress.phase === "ai" ? `AI 正在看${looking.current === "images" ? "图片" : "视频"}` : (steps[at]?.now ?? "正在准备")}…`}
-        {value !== null && <span className="percent">{Math.floor(value * 100)}%</span>}
+        {status.stopping ? "正在停下…" : status.paused ? "已暂停" : `${title}…`}
+        {value !== null && <span className="percent">本阶段 {Math.floor(value * 100)}%</span>}
       </h1>
       <Bar value={value} />
       <ol className="steps">
@@ -97,7 +93,7 @@ export function ScanPanel({ status, settings }: { status: Status; settings: Sett
           <>
             <dt>AI 已看</dt>
             <dd>
-              {count(progress.done)} / {count(progress.total)} {looking.current === "images" ? "个图片" : "个视频"}
+              {count(progress.done)} / {count(progress.total)} {phase === "images" ? "个图片" : "个视频"}
             </dd>
           </>
         )}
@@ -109,10 +105,13 @@ export function ScanPanel({ status, settings }: { status: Status; settings: Sett
             </dd>
           </>
         )}
+        {progress.phase === "matching" && progress.total > 0 && (
+          <><dt>已细比</dt><dd>{count(progress.done)} / {count(progress.total)} {phase === "documents" ? "对文档" : "项"}</dd></>
+        )}
         <dt>用时</dt>
         <dd>
           {duration(progress.seconds)}
-          {remaining && !status.paused && `，还要${remaining}`}
+          {remaining && !status.paused && !status.stopping && `，本阶段还需${remaining}`}
         </dd>
         <dt>当前</dt>
         <dd className="current" title={progress.current}>
@@ -127,7 +126,7 @@ export function ScanPanel({ status, settings }: { status: Status; settings: Sett
           停止
         </button>
       </div>
-      <p className="muted">扫描只读取文件，不会改动。中途停下也没关系，读完的文件下次不用重读。</p>
+      <p className="muted">扫描只读取文件，不会改动。能核实未变化的文件会复用缓存，部分挂载盘需要重新读取。</p>
     </section>
   );
 }

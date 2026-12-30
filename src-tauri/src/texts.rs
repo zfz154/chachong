@@ -43,9 +43,23 @@ pub struct Gist {
     pub chars: u32,
     /// 记号的疏密：每 2 的几次方个片段留一个
     level: u32,
+    /// 同长文本的分段采样，只负责补充候选，不用于计算差异或分数。
+    #[serde(default)]
+    aligned: Vec<u16>,
     /// 记号另外存，不放进这段文字里
     #[serde(skip)]
     pub marks: Vec<u64>,
+}
+
+fn aligned_sample(tokens: &[Token]) -> Vec<u16> {
+    // 同长度使用相同位置。分段内错开取样，避免每隔几字改一处时固定踩在改动上。
+    let n = tokens.len().min(64);
+    (0..n).map(|i| {
+        let from = i * tokens.len() / n;
+        let width = (i + 1) * tokens.len() / n - from;
+        let at = from + mix((i + tokens.len()) as u64) as usize % width;
+        mix(tokens[at].hash) as u16
+    }).collect()
 }
 
 fn normalized(tokens: &[Token]) -> Hash {
@@ -53,9 +67,13 @@ fn normalized(tokens: &[Token]) -> Hash {
     // 同一摘要共用一份候选和细比结果，所以凡是影响分行的边界都要一致。
     // 纯文字的折行不参与，两句之间有无换行也不影响分行。
     let rows = has_rows(tokens);
-    for t in tokens {
-        h.update(&t.hash.to_le_bytes());
-        h.update(&[t.ends as u8, t.table_end as u8, (rows && row_end(t)) as u8]);
+    let mut buffer = [0u8; 11 * 1024];
+    for block in tokens.chunks(1024) {
+        for (t, dst) in block.iter().zip(buffer.chunks_exact_mut(11)) {
+            dst[..8].copy_from_slice(&t.hash.to_le_bytes());
+            dst[8..].copy_from_slice(&[t.ends as u8, t.table_end as u8, (rows && row_end(t)) as u8]);
+        }
+        h.update(&buffer[..block.len() * 11]);
     }
     *h.finalize().as_bytes()
 }
@@ -133,11 +151,12 @@ fn row_keys(row: &[Token]) -> Vec<u64> {
     keys
 }
 
-/// 报价单中相邻价格之间常不足八个词，挑候选用较短的片段，细比仍要核实原文。
+/// 正文沿用细比的八词窗口，避免长文仅凭大量常用四字短语进入全文核验。
+/// 报价、条款中的密集修改另用下方的分行、编号和数值模板定位。
 /// 长文另取每个最短可查区间中的最小记号。这样即使全局抽样没有抽到短条款，
 /// 完整嵌入的条款也会在两边产生一致的局部记号，无需把长文的所有片段留在缓存。
 fn candidate_marks(tokens: &[Token]) -> (u32, Vec<u64>) {
-    const SEED: usize = 4;
+    const SEED: usize = SPAN;
     const WIDTH: usize = SHORTEST - SEED + 1;
     let mut ids = windows(tokens, SEED);
     // 重复模板的共同文字去重后可能只剩十几个记号。按出现次数编号，
@@ -226,17 +245,41 @@ fn candidates(gists: &[&Gist], ctl: &Control) -> Result<(Vec<(u32, u32)>, bool),
             }
         }
     }
-    let near = shared
+    let mut near: Vec<_> = shared
         .into_iter()
         .filter_map(|((a, b), n)| {
             let (x, y) = (gists[a as usize], gists[b as usize]);
+            // 两类记号都参与了共同数 n。分母也要计入局部最小值，否则长文的
+            // 抽样间隔越大，越容易把几个常用短语当成全文相似。两边抽样密度
+            // 不同时只计双方都有机会保留的区间，短文包含在长文中仍按短文判断。
             let limit = u64::MAX >> x.level.max(y.level);
-            let count = |g: &Gist| g.marks.partition_point(|m| *m <= limit);
+            let upper = u64::MAX >> x.level.min(y.level);
+            let count = |g: &Gist| {
+                if limit == upper { return g.marks.len(); }
+                g.marks.partition_point(|m| *m <= limit)
+                    + (g.marks.len() - g.marks.partition_point(|m| *m <= upper))
+            };
             let available = count(x).min(count(y));
             // 短条款在长文抽样密度下可能只分到一个局部最小值，仍送去逐字核实。
             (available <= 1 || n >= 2 && n as f32 >= 0.15 * available as f32).then_some((a, b))
         })
         .collect();
+    // 等长文档的原位比对还能发现连续相同文字不足八词的密集修订。
+    // 只在相同字数桶内补充。最终仍按 covered 逐词核实，不能用抽样估算缺字。
+    let mut lengths: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, g) in gists.iter().enumerate() {
+        if g.aligned.is_empty() { continue; }
+        let bucket = lengths.entry(g.chars).or_default();
+        for (k, &j) in bucket.iter().enumerate() {
+            if k % 1024 == 0 { ctl.checkpoint()?; }
+            if near.len() >= budget { limited = true; break; }
+            let matches = g.aligned.iter().zip(&gists[j].aligned).filter(|(x, y)| x == y).count();
+            if matches * 4 >= g.aligned.len() { near.push((j as u32, i as u32)); }
+        }
+        bucket.push(i);
+    }
+    near.sort_unstable();
+    near.dedup();
     Ok((near, limited))
 }
 
@@ -463,7 +506,7 @@ pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &
     let known = cache.gists(list.iter().map(|c| (c.path.as_str(), c.size, c.cache_stamp)), || ctl.is_cancelled());
     ctl.checkpoint()?;
     let todo: Vec<usize> = (0..list.len()).filter(|&i| known[i].is_none()).collect();
-    prog.start(Phase::Documents, todo.len() as u64, 0);
+    prog.start(Phase::Documents, todo.len() as u64, todo.iter().map(|&i| list[i].size).sum());
     let fresh: Mutex<Vec<(usize, Gist)>> = Mutex::default();
     let skips: Mutex<Vec<Skip>> = Mutex::default();
     run_tasks(todo, list, volumes, threads(), ctl, &|i| {
@@ -476,6 +519,7 @@ pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &
                 let (level, marks) = if long { candidate_marks(&tokens) } else { (0, vec![]) };
                 let gist = Gist {
                     hash,
+                    aligned: if long { aligned_sample(&tokens) } else { Vec::new() },
                     normalized: normalized(&tokens),
                     links: info.links,
                     identity: info.identity.map(|i| (i.volume, i.id)),
@@ -486,7 +530,7 @@ pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &
                 if tokens.is_empty() && info.size > 1024 && format_of(&c.path) == Some(Format::Pdf) {
                     lock(&skips).push(Skip { path: c.path.clone(), reason: Reason::NoText, dir: false });
                 } else {
-                    if info.mtime.abs_diff(c.mtime) < SAME_TIME && info.size == c.size {
+                    if c.cache_stamp != 0 && info.mtime.abs_diff(c.mtime) < SAME_TIME && info.size == c.size {
                         cache.save_gist(&c.path, c.size, c.cache_stamp, &gist);
                     }
                     lock(&fresh).push((i, gist));
@@ -495,6 +539,7 @@ pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &
             Err(TextFail::Cancelled) => return Err(Cancelled),
             Err(TextFail::Reason(reason)) => lock(&skips).push(Skip { path: c.path.clone(), reason, dir: false }),
         }
+        prog.done_bytes.fetch_add(c.size, std::sync::atomic::Ordering::Relaxed);
         prog.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     })?;
@@ -502,7 +547,7 @@ pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &
     for (i, gist) in fresh.into_inner().unwrap_or_else(|e| e.into_inner()) {
         gists[i] = Some(gist);
     }
-    cache.touch_gists(list.iter().map(|c| c.path.as_str()));
+    cache.touch_gists(list.iter().filter(|c| c.cache_stamp != 0).map(|c| c.path.as_str()));
 
     prog.start(Phase::Matching, 0, 0);
     // 相同正文无需竞争候选名额。每种正文只取一份参与细比，保留全部文件编号供分组。
@@ -534,7 +579,9 @@ pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &
         }
     }
 
-    prog.start(Phase::Matching, left.len() as u64, 0);
+    // 长短文档的细比成本相差很大。按本轮需要核对的两侧文件大小加权。
+    let work = |a: u32, b: u32| list[a as usize].size + list[b as usize].size;
+    prog.start(Phase::Matching, left.len() as u64, left.iter().map(|&(a,b)| work(a,b)).sum());
     let weight = |id: u32| of(id).chars as usize * (std::mem::size_of::<(u64, u32)>() + 16);
     let mut sheets: HashMap<u32, Sheet> = HashMap::new();
     let mut rest = left.as_slice();
@@ -576,6 +623,7 @@ pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &
             .map(|&(a, b)| {
                 ctl.checkpoint()?;
                 let gone = sheets.get(&a).zip(sheets.get(&b)).map(|(x, y)| missing(x, y));
+                prog.done_bytes.fetch_add(work(a, b), std::sync::atomic::Ordering::Relaxed);
                 prog.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(gone.map(|gone| (a, b, gone)))
             })
@@ -644,7 +692,7 @@ mod tests {
             let gist = |text: &str| {
                 let tokens = words::tokens(text);
                 let (level, marks) = candidate_marks(&tokens);
-                Gist { hash: [0; 32], normalized: normalized(&tokens), links: 1, identity: None, chars: tokens.len() as u32, level, marks }
+                Gist { hash: [0; 32], normalized: normalized(&tokens), aligned: vec![], links: 1, identity: None, chars: tokens.len() as u32, level, marks }
             };
             assert_eq!(candidates(&[&gist(a), &gist(b)], &Control::default()).unwrap(), (vec![(0, 1)], false));
             assert_eq!(gone(a, b), expected);
@@ -704,7 +752,7 @@ mod tests {
         assert_eq!(candidate_marks(&a), candidate_marks(&b));
         let gist = |tokens: &[Token]| {
             let (level, marks) = candidate_marks(tokens);
-            Gist { hash: [0; 32], normalized: normalized(tokens), links: 1, identity: None, chars: tokens.len() as u32, level, marks }
+            Gist { hash: [0; 32], normalized: normalized(tokens), aligned: vec![], links: 1, identity: None, chars: tokens.len() as u32, level, marks }
         };
         let c = words::tokens(&contract(4000, "\n"));
         assert_eq!(candidates(&[&gist(&a), &gist(&c)], &Control::default()).unwrap(), (vec![(0, 1)], false));
@@ -712,11 +760,38 @@ mod tests {
     }
 
     #[test]
+    fn long_prose_separates_common_phrases_but_keeps_containment_and_dense_edits() {
+        let gist = |text: &str| {
+            let tokens = words::tokens(text);
+            let (level, marks) = candidate_marks(&tokens);
+            Gist { hash: [0; 32], normalized: normalized(&tokens), aligned: aligned_sample(&tokens),
+                links: 1, identity: None, chars: tokens.len() as u32, level, marks }
+        };
+        let a = line(0, 12000);
+        let b: String = a.chars().enumerate().map(|(i,c)| if i % 7 == 2 { '龘' } else { c }).collect();
+        let clause = line(3000, 3200);
+        let matches = |x: &str, y: &str| candidates(&[&gist(x), &gist(y)], &Control::default()).unwrap().0;
+        assert_eq!(matches(&a, &b), [(0, 1)]);
+        assert_eq!(gone(&a, &b), (1714, 1714));
+        assert_eq!(matches(&clause, &a), [(0, 1)]);
+        let mixed = |base| (0..4000).map(|i| format!("{}{}",line(i * 4, 4),line(base + i * 4, 4))).collect::<String>();
+        let (x, y) = (mixed(1), mixed(2));
+        // 一半原位相同的两篇等长文本会触发保守的同长补查，细比必须全部判为不同。
+        assert_eq!(gone(&x, &y), (32000, 32000));
+        // 将原位补查单独隔离，验证普通短语不再令正文索引本身产生候选。
+        let (mut gx, mut gy) = (gist(&x), gist(&y));
+        gx.aligned.clear();
+        gy.aligned.clear();
+        assert!(candidates(&[&gx, &gy], &Control::default()).unwrap().0.is_empty());
+        assert!(matches(&x, &format!("{y}末")).is_empty());
+    }
+
+    #[test]
     fn short_piece_inside_a_long_text_is_a_candidate() {
         let gist = |text: &str| {
             let tokens = words::tokens(text);
             let (level, marks) = sketch(&spans(&tokens));
-            Gist { hash: [0; 32], normalized: normalized(&tokens), links: 1, identity: None, chars: tokens.len() as u32, level, marks }
+            Gist { hash: [0; 32], normalized: normalized(&tokens), aligned: vec![], links: 1, identity: None, chars: tokens.len() as u32, level, marks }
         };
         // 二十万字里的三千字
         let numbers = |from: u32, to: u32| (from..to).map(|i| format!("w{i} ")).collect::<String>();

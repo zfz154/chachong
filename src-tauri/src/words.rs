@@ -545,6 +545,13 @@ pub fn tokens(text: &str) -> Vec<Token> {
     let horizontal = |c: char| c.is_whitespace() && !matches!(c, '\n' | '\r' | '\t');
     let decimal = |s: &str| s.strip_prefix(['.', '．']).is_some_and(|r| r.starts_with(char::is_numeric));
     for (at, c) in text.char_indices() {
+        // 常用汉字一定独立成词，不必为每个字遍历一遍运算符、货币和标点集合。
+        if ('\u{4e00}'..='\u{9fff}').contains(&c) {
+            out.push(Token { hash: mix(c as u64 + 1), start: at as u32, end: (at + 3) as u32,
+                ends: false, table_end: false, line_end: false, numeric: false });
+            open = false;
+            continue;
+        }
         if c == '\n' {
             end_row(&mut out[first..], &text[start..at], start);
             first = out.len();

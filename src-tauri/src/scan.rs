@@ -538,6 +538,41 @@ pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) ->
     prog.start(Phase::Listing, 0, 0);
     let mut tree = walk(&roots, &actual_roots, &projects, &volumes, &rules, ctl, prog)?;
     tree.stats.excluded += skipped;
+    // 清点后只安排实际存在且允许比对的类别。受保护的正文仍需计入未比较数。
+    let mut jobs = Vec::new();
+    if !compare {
+        for (kind, enabled, phase) in [
+            (Kind::Image, request.images, Phase::Images),
+            (Kind::Video, request.videos, Phase::Videos),
+            (Kind::Song, request.songs, Phase::Songs),
+            (Kind::Setup, request.setups, Phase::Setups),
+            (Kind::Document, request.docs, Phase::Documents),
+        ] {
+            if !enabled { continue; }
+            let mut ids = Vec::new();
+            for (i, f) in tree.files.iter().enumerate() {
+                if f.size == 0 || look::kind_of(&f.name) != Some(kind) { continue; }
+                let dir = &tree.dirs[f.dir as usize];
+                let private = dir.protect == Some(Protect::AppData)
+                    || kind == Kind::Document && dir.protect == Some(Protect::Project) && !tree.project_docs.contains(&f.dir)
+                    || kind == Kind::Setup && !matches!(dir.protect, None | Some(Protect::Portable));
+                if private {
+                    if kind == Kind::Document { tree.stats.excluded_docs += 1; }
+                } else {
+                    ids.push(i);
+                }
+            }
+            if ids.is_empty() {
+                if kind == Kind::Document { tree.stats.docs = Some(0); }
+                continue;
+            }
+            if matches!(kind, Kind::Video | Kind::Song) && crate::video::tool().is_none() {
+                tree.stats.no_video_tool = true;
+                continue;
+            }
+            jobs.push((kind, phase, ids));
+        }
+    }
 
     // 大小独一无二的文件不可能有重复；对比时还要求两边都有这个大小
     let mut sizes: HashMap<u64, (u32, u8)> = HashMap::new();
@@ -561,9 +596,18 @@ pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) ->
             cache_stamp: 0,
         })
         .collect();
+    let mut steps = vec![Phase::Listing];
+    if !candidates.is_empty() { steps.extend([Phase::Sampling, Phase::Hashing]); }
+    for &(kind, phase, _) in &jobs {
+        steps.push(phase);
+        if kind == Kind::Video && request.clips { steps.push(Phase::Sounds); }
+    }
+    steps.push(Phase::Grouping);
+    prog.plan(steps);
+    if !candidates.is_empty() { prog.prepare(Phase::Sampling); }
     candidates.par_iter_mut().try_for_each(|c| {
         ctl.checkpoint()?;
-        c.cache_stamp = winfs::cache_stamp(&c.path);
+        if mount_devices[c.root as usize].is_none() { c.cache_stamp = winfs::cache_stamp(&c.path); }
         Ok::<_, Cancelled>(())
     })?;
     let mut known =
@@ -578,7 +622,7 @@ pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) ->
 
     // 第一轮：小文件整个读，大文件抽样
     let todo: Vec<usize> = (0..candidates.len()).filter(|&i| known[i].is_none()).collect();
-    prog.start(Phase::Sampling, todo.len() as u64, 0);
+    if !candidates.is_empty() { prog.start(Phase::Sampling, todo.len() as u64, 0); }
     run_tasks(todo, &candidates, &volumes, usize::MAX, ctl, &|i| {
         let c = &candidates[i];
         prog.set_current(&c.path);
@@ -624,7 +668,11 @@ pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) ->
         .filter(|&i| known[i].as_ref().is_some_and(|k| k.full.is_none()))
         .collect();
     todo.sort_unstable();
-    prog.start(Phase::Hashing, todo.len() as u64, todo.iter().map(|&i| candidates[i].size).sum());
+    if todo.is_empty() {
+        prog.omit(Phase::Hashing);
+    } else {
+        prog.start(Phase::Hashing, todo.len() as u64, todo.iter().map(|&i| candidates[i].size).sum());
+    }
     run_tasks(todo, &candidates, &volumes, usize::MAX, ctl, &|i| {
         let c = &candidates[i];
         prog.set_current(&c.path);
@@ -658,7 +706,6 @@ pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) ->
     })?;
     writer.flush();
 
-    prog.start(Phase::Grouping, 0, 0);
     for (i, info) in found.into_inner().unwrap_or_else(|e| e.into_inner()) {
         known[i] = Some(info);
     }
@@ -699,12 +746,11 @@ pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) ->
         })
         .collect();
     let mut links = Links::default();
-    if !compare {
-        for (kind, wanted) in [(Kind::Image, request.images), (Kind::Video, request.videos), (Kind::Song, request.songs), (Kind::Setup, request.setups), (Kind::Document, request.docs)] {
-            if wanted {
-                let identities = candidates.iter().zip(&known).filter_map(|(c, k)| Some((c.file, k.as_ref()?.identity?))).collect();
-                find_similar(kind, request, &mut tree, &mut contents, &mut links, &identities, &bad, &volumes, cache, ctl, prog)?;
-            }
+    if !jobs.is_empty() {
+        let identities = candidates.iter().zip(&known).filter_map(|(c, k)| Some((c.file, k.as_ref()?.identity?))).collect();
+        for (kind, phase, ids) in jobs {
+            prog.prepare(phase);
+            find_similar(kind, &ids, &mount_devices, request, &mut tree, &mut contents, &mut links, &identities, &bad, &volumes, cache, ctl, prog)?;
         }
     }
     prog.start(Phase::Grouping, 0, 0);
@@ -737,6 +783,8 @@ struct Links {
 #[allow(clippy::too_many_arguments)]
 fn find_similar(
     kind: Kind,
+    ids: &[usize],
+    mount_devices: &[Option<String>],
     request: &Request,
     tree: &mut Tree,
     contents: &mut Vec<Unit>,
@@ -748,10 +796,6 @@ fn find_similar(
     ctl: &Control,
     prog: &Progress,
 ) -> Result<(), Failure> {
-    if matches!(kind, Kind::Video | Kind::Song) && crate::video::tool().is_none() {
-        tree.stats.no_video_tool = true;
-        return Ok(());
-    }
     let mut content_of: HashMap<u32, usize> = HashMap::new();
     for (id, unit) in contents.iter().enumerate() {
         content_of.extend(unit.files.iter().map(|f| (f.0, id)));
@@ -774,19 +818,9 @@ fn find_similar(
         }
     }
     let mut looked = 0;
-    for (i, f) in tree.files.iter().enumerate() {
+    for &i in ids {
+        let f = &tree.files[i];
         let dir = &tree.dirs[f.dir as usize];
-        if f.size == 0 || look::kind_of(&f.name) != Some(kind) { continue; }
-        // 明确选入项目内部的资料目录时仍比较正文，保护标记和手动选择规则保持不变。
-        let private = dir.protect == Some(Protect::AppData)
-            || kind == Kind::Document && dir.protect == Some(Protect::Project)
-                && !tree.project_docs.contains(&f.dir)
-            // 装好的程序不是安装包
-            || kind == Kind::Setup && !matches!(dir.protect, None | Some(Protect::Portable));
-        if private {
-            if kind == Kind::Document { tree.stats.excluded_docs += 1; }
-            continue;
-        }
         let path = join(&dir_path(&tree.dirs, f.dir), &f.name);
         if bad.contains(&path) {
             continue;
@@ -842,7 +876,8 @@ fn find_similar(
     }
     list.par_iter_mut().try_for_each(|c| {
         ctl.checkpoint()?;
-        c.cache_stamp = winfs::cache_stamp(&c.path);
+        // FUSE-rclone 没有可靠的 NTFS 变更序号。直接读原件，不预先逐份打开查询 USN。
+        if mount_devices[c.root as usize].is_none() { c.cache_stamp = winfs::cache_stamp(&c.path); }
         Ok::<_, Cancelled>(())
     })?;
     let (mut twins, mut upgrades) = (Vec::new(), Vec::new());
@@ -869,12 +904,6 @@ fn find_similar(
     } = Some(looked);
     tree.stats.limited |= found.limited;
     add_skips(&mut tree.skips, &mut tree.stats, found.skips);
-    let mut cut = clips::Found::default();
-    if kind == Kind::Video && request.clips {
-        cut = clips::find(&list, &found.seen, &found.pairs, volumes, cache, ctl, prog)?;
-        tree.stats.clips = Some(cut.heard);
-        tree.stats.silent = cut.silent;
-    }
     let mut same = ai::Found::default();
     if matches!(kind, Kind::Image | Kind::Video) && request.ai {
         same = ai::find(kind, &list, &found.seen, &found.pairs, volumes, cache, ctl, prog)?;
@@ -886,6 +915,14 @@ fn find_similar(
                 .filter(|(seen, _)| seen.as_ref().and_then(|s| s.media.as_ref()).is_some_and(|m| !m.unverified_frames))
                 .map(|(_, group)| group.len() as u64).sum::<u64>();
         }
+    }
+
+    // AI 仍属于图片或视频步骤，结束后再进入片段步骤，避免进度倒退。
+    let mut cut = clips::Found::default();
+    if kind == Kind::Video && request.clips {
+        cut = clips::find(&list, &found.seen, &found.pairs, volumes, cache, ctl, prog)?;
+        tree.stats.clips = Some(cut.heard);
+        tree.stats.silent = cut.silent;
     }
 
     // 有相似的，或者本来就有相同副本的，才需要记下来
