@@ -145,6 +145,13 @@ fn excluded(snap: &Snapshot, key: u32, excluded: &[String]) -> bool {
     excluded.iter().any(|root| is_inside(&actual, root) || is_inside(&path, root))
 }
 
+fn checked_path(snap: &Snapshot, key: u32, file: &File) -> io::Result<String> {
+    let (path, device) = winfs::verified_path(file)?;
+    let expected = snap.mount_devices.get(root_of(snap, key)).and_then(Option::as_ref);
+    if device.as_ref() != expected { return Err(io::ErrorKind::InvalidData.into()); }
+    Ok(path)
+}
+
 fn verify_backup(snap: &Snapshot, key: u32) -> bool {
     let path = snap.file_path(key);
     let f = &snap.files[key as usize];
@@ -154,7 +161,7 @@ fn verify_backup(snap: &Snapshot, key: u32) -> bool {
     let Ok(info) = handle_info(&file) else { return false };
     info.size == content.size && info.identity == f.identity
         && f.ea != EaState::Unknown && winfs::extended_attributes(&file) == f.ea
-        && winfs::final_path(&file).is_ok_and(|p| same_path(&p, &actual_path(snap, key, &path)))
+        && checked_path(snap, key, &file).is_ok_and(|p| same_path(&p, &actual_path(snap, key, &path)))
         && hash_whole(&mut file, info.size, &Control::default(), &|_| ()).is_ok_and(|h| h == content.hash)
 }
 
@@ -473,7 +480,7 @@ impl Worker<'_> {
         // 目录联接或盘符可能在扫描后被重新指向别处。核对已经打开的实际文件。
         let root = root_of(self.snap, id);
         let expected = actual_path(self.snap, id, path);
-        let actual = winfs::final_path(file).map_err(|_| Stop::Skip("无法核实文件所在的实际目录".into()))?;
+        let actual = checked_path(self.snap, id, file).map_err(|_| Stop::Skip("无法核实实际目录或挂载设备已改变，请重新扫描".into()))?;
         if !crate::places::same_path(&actual, &expected) ||
             (self.snap.mode == Mode::Compare && root == 1 && crate::places::is_inside(&actual, &self.snap.actual_roots[0])) {
             return Err(Stop::Skip("文件的实际位置已改变，请重新扫描".into()));

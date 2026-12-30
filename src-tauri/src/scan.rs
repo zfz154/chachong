@@ -530,8 +530,9 @@ pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) ->
     let rules = exclusion_rules(&request.roots, &request.exclude);
     let Selection { roots, skipped, projects } = select_roots(request.mode, &request.roots, &rules).map_err(Failure::Message)?;
     let compare = request.mode == Mode::Compare;
-    let actual_roots = roots.iter().map(|r| winfs::resolved(r).map_err(|_| Failure::Message(format!("找不到实际目录：{r}"))))
-        .collect::<Result<Vec<_>, _>>()?;
+    let (actual_roots, mount_devices): (Vec<_>, Vec<_>) = roots.iter()
+        .map(|r| winfs::resolved_root(r).map_err(|_| Failure::Message(format!("找不到实际目录：{r}"))))
+        .collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
     let volumes: Vec<Volume> = roots.iter().map(|r| winfs::volume_of(r)).collect();
 
     prog.start(Phase::Listing, 0, 0);
@@ -709,7 +710,9 @@ pub fn scan(request: &Request, cache: &Cache, ctl: &Control, prog: &Progress) ->
     prog.start(Phase::Grouping, 0, 0);
     tree.stats.read_bytes = read.load(Relaxed);
     tree.stats.seconds = prog.seconds();
-    assemble(request, roots, actual_roots, tree, contents, links, ctl)
+    let mut snap = assemble(request, roots, actual_roots, tree, contents, links, ctl)?;
+    snap.mount_devices = mount_devices;
+    Ok(snap)
 }
 
 /// 一份内容和它所在的文件：文件编号、硬链接个数、身份
@@ -1018,6 +1021,7 @@ fn assemble(request: &Request, roots: Vec<String>, actual_roots: Vec<String>, mu
         version: SNAPSHOT_VERSION,
         mode: request.mode,
         actual_roots,
+        mount_devices: Vec::new(),
         input_roots: request.roots.clone(),
         exclude: request.exclude.clone(),
         roots,

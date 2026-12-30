@@ -357,6 +357,9 @@ pub struct Snapshot {
     pub exclude: Vec<String>,
     #[serde(default)]
     pub actual_roots: Vec<String>,
+    /// 无 DOS 卷名的挂载按本次设备名绑定，换盘后不能沿用旧结果。
+    #[serde(default)]
+    pub mount_devices: Vec<Option<String>>,
     pub dirs: Vec<DirRec>,
     pub files: Vec<FileRec>,
     pub contents: Vec<Content>,

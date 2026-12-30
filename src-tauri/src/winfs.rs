@@ -15,7 +15,8 @@ use windows::core::{implement, Ref, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{E_ABORT, FILETIME, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     FindClose, FindFirstStreamW, FindNextStreamW, FindStreamInfoStandard, WIN32_FIND_STREAM_DATA,
-    GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    GetFinalPathNameByHandleW, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_DOS, VOLUME_NAME_NT,
+    GetLogicalDrives, GetVolumeInformationByHandleW, QueryDosDeviceW,
     FileBasicInfo, FILE_BASIC_INFO, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo, GetDriveTypeW, GetFileInformationByHandle,
     GetFileInformationByHandleEx, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
     SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_DISPOSITION_FLAG_DELETE,
@@ -330,32 +331,82 @@ pub(crate) fn cache_stamp(path: &str) -> u64 {
 
 /// 文件夹的身份，用来发现“两个文件夹其实是同一个”
 pub fn folder_identity(path: &str) -> Option<Identity> {
-    let dir = OpenOptions::new()
+    handle_info(&open_directory(path).ok()?).ok()?.identity
+}
+
+fn open_directory(path: &str) -> io::Result<File> {
+    OpenOptions::new()
         .access_mode(0)
         .share_mode(SHARE_READ | SHARE_WRITE | SHARE_DELETE)
         .custom_flags(FLAG_BACKUP_SEMANTICS)
         .open(verbatim(path))
-        .ok()?;
-    handle_info(&dir).ok()?.identity
 }
 
 /// 保留输入路径供界面显示，另用 Windows 解析后的路径检查目录联接和盘符别名。
 pub fn resolved(path: &str) -> io::Result<String> {
-    let full = fs::canonicalize(verbatim(path))?;
-    full.to_str().map(plain).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+    resolved_root(path).map(|(path, _)| path)
 }
 
-pub fn final_path(file: &File) -> io::Result<String> {
+pub(crate) fn resolved_root(path: &str) -> io::Result<(String, Option<String>)> {
+    match fs::canonicalize(verbatim(path)) {
+        Ok(full) => Ok((plain(full.to_str().ok_or(io::ErrorKind::InvalidData)?), None)),
+        Err(e) if e.raw_os_error() == Some(1005) => verified_path(&open_directory(path)?),
+        Err(e) => Err(e),
+    }
+}
+
+fn handle_path(file: &File, flags: GETFINALPATHNAMEBYHANDLE_FLAGS) -> io::Result<String> {
     let mut buf = vec![0u16; 512];
     loop {
-        let n = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, VOLUME_NAME_DOS) } as usize;
+        let n = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, flags) } as usize;
         if n == 0 { return Err(io::Error::last_os_error()); }
         if n < buf.len() {
             let text = String::from_utf16(&buf[..n]).map_err(|_| io::ErrorKind::InvalidData)?;
-            return Ok(plain(&text));
+            return Ok(text);
         }
         buf.resize(n + 1, 0);
     }
+}
+
+// WinFsp 的 rclone 卷可能没有 DOS 卷名。只接受句柄解析出的规范 NT 路径，
+// 再与系统当前盘符映射整段匹配。多个盘符指向同一卷时统一用最前一个。
+fn drive_path(nt: &str, drive: char, device: &str) -> Option<String> {
+    if !device.starts_with(r"\Device\") || device[r"\Device\".len()..].is_empty()
+        || device[r"\Device\".len()..].contains('\\')
+        || !nt.get(..device.len())?.eq_ignore_ascii_case(device) { return None; }
+    let tail = nt.get(device.len()..)?;
+    if !tail.starts_with('\\') || tail.split('\\').any(|p| matches!(p, "." | "..")) { return None; }
+    Some(format!("{drive}:{tail}"))
+}
+
+pub(crate) fn verified_path(file: &File) -> io::Result<(String, Option<String>)> {
+    let original = match handle_path(file, VOLUME_NAME_DOS) {
+        Ok(path) => return Ok((plain(&path), None)),
+        Err(e) if e.raw_os_error() == Some(1005) => e,
+        Err(e) => return Err(e),
+    };
+    let mut fs_name = [0; 128];
+    unsafe { GetVolumeInformationByHandleW(HANDLE(file.as_raw_handle()), None, None, None, None, Some(&mut fs_name)) }
+        .map_err(win_err)?;
+    if !from_wide(&fs_name).eq_ignore_ascii_case("FUSE-rclone") { return Err(original); }
+    let nt = handle_path(file, VOLUME_NAME_NT)?;
+    let mask = unsafe { GetLogicalDrives() };
+    let mut target = [0; 4096];
+    for (bit, drive) in ('A'..='Z').enumerate() {
+        if mask & (1 << bit) == 0 { continue; }
+        let name = HSTRING::from(format!("{drive}:"));
+        let n = unsafe { QueryDosDeviceW(&name, Some(&mut target)) };
+        if n == 0 { continue; }
+        let device = from_wide(&target[..n as usize]);
+        if let Some(path) = drive_path(&nt, drive, &device) {
+            return Ok((path, Some(device)));
+        }
+    }
+    Err(original)
+}
+
+pub fn final_path(file: &File) -> io::Result<String> {
+    verified_path(file).map(|(path, _)| path)
 }
 
 // Win32 的 FindFirstStreamW 不返回扩展属性，需另外查询 FILE_FULL_EA_INFORMATION。
@@ -846,6 +897,19 @@ mod tests {
         assert!(is_drive_root(r"D:\") && is_drive_root(r"\\nas\照片") && !is_drive_root(r"D:\a"));
         assert_eq!(verbatim(r"\\nas\照片\a").to_str().unwrap(), r"\\?\UNC\nas\照片\a");
         assert_eq!(plain(r"\\?\UNC\nas\照片\a"), r"\\nas\照片\a");
+    }
+
+    #[test]
+    fn virtual_drive_requires_the_complete_device_and_preserves_names() {
+        let device = r"\Device\Volume{abc}";
+        assert_eq!(drive_path(r"\Device\Volume{ABC}\", 'R', device).as_deref(), Some(r"R:\"));
+        assert_eq!(drive_path(r"\Device\Volume{abc}\子目录\file. ", 'M', device).as_deref(),
+            Some(r"M:\子目录\file. "));
+        for invalid in [r"\Device\Volume{abc}2\x", r"\Device\Volume{other}\x",
+            r"\Device\Volume{abc}\..\x", r"\Device\Volume{abc}"] {
+            assert!(drive_path(invalid, 'M', device).is_none());
+        }
+        assert!(drive_path(r"\Device\Volume{abc}\dir\x", 'M', r"\Device\Volume{abc}\dir").is_none());
     }
 
     #[test]

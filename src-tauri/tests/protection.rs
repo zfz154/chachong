@@ -17,6 +17,25 @@ fn execute(lab: &Lab, snap: &Snapshot, plan: &remove::Plan) -> remove::Outcome {
 }
 
 #[test]
+fn different_mount_after_confirmation_cannot_serve_as_backup_or_target() {
+    for side in 0..2 {
+        let lab = Lab::new("mount-change");
+        lab.write("a/keep.bin", b"same data");
+        lab.write("b/duplicate.bin", b"same data");
+        let mut snap = lab.compare("a", "b");
+        let target = view(&snap).groups[0].items.iter().find(|i| i.tick).unwrap().key;
+        let plan = remove::plan(&snap, &[target], Action::Delete);
+        assert_eq!(plan.keys(), [target]);
+        // 模拟扫描时记录的挂载已被别的设备替换，文件路径和内容仍完全相同。
+        snap.mount_devices[side] = Some(r"\Device\Volume{previous}".into());
+        let done = execute(&lab, &snap, &plan);
+        assert_eq!(done.files, 0);
+        assert!(done.problems.iter().any(|p| p.reason.contains("挂载设备")));
+        assert!(lab.exists("a/keep.bin") && lab.exists("b/duplicate.bin"));
+    }
+}
+
+#[test]
 fn new_protection_on_the_junction_entrance_stops_an_old_plan() {
     for marker in ["Cargo.toml", "widget.dll"] {
         let lab = Lab::new("junction-protect");
