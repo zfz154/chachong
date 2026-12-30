@@ -370,9 +370,18 @@ fn parse(text: &str, size: u64) -> Option<Media> {
     let mut inside = false;
     let mut notes = blake3::Hasher::new();
     let mut continuation = false;
+    let mut metadata_indent = None;
     let mut playback = blake3::Hasher::new();
     let mut track = 0u32;
-    for line in text.lines().map(str::trim) {
+    for raw in text.lines() {
+        let line = raw.trim();
+        let indent = raw.len() - raw.trim_start().len();
+        if line == "Metadata:" {
+            metadata_indent = Some(indent);
+            continuation = false;
+            continue;
+        }
+        if metadata_indent.is_some_and(|depth| indent <= depth) { metadata_indent = None; }
         // FFmpeg 对多行批注的续行只输出冒号与正文。
         if continuation && line.starts_with(':') {
             tag(&mut notes, track, "", &line[1..]);
@@ -427,7 +436,12 @@ fn parse(text: &str, size: u64) -> Option<Media> {
             let name = name.trim().to_ascii_lowercase();
             match name.as_str() {
                 "stereo_mode" | "stereo 3d" if inside => tag(&mut playback, track, &name, value.trim()),
-                "title" | "description" | "comment" | "artist" | "author" | "copyright" | "creation_time" | "date" => {
+                // 这些字段由封装器生成，实际时长和音画轨另行核对。
+                "encoder" | "duration" | "major_brand" | "minor_version" | "compatible_brands"
+                | "vendor_id" if metadata_indent.is_some() => {}
+                "handler_name" if matches!(value.trim(), "VideoHandler" | "SoundHandler" | "SubtitleHandler" | "DataHandler") => {}
+                _ if metadata_indent.is_some() || matches!(name.as_str(),
+                    "title" | "description" | "comment" | "artist" | "author" | "copyright" | "creation_time" | "date") => {
                     tag(&mut notes, track, &name, value.trim());
                     continuation = true;
                 }
@@ -517,6 +531,39 @@ pub(crate) fn overview(path: &str, ctl: &Control) -> Result<Overview, VideoFail>
     }
     if frames.len() != decoded.out.len() / FRAME_BYTES { return Err(VideoFail::Unreadable); }
     Ok(Overview { pixels: decoded.out, frames })
+}
+
+/// 在声音定位附近检查完整、逐帧一致的片段。画面时标确定最终位置，
+/// 避免声音记号舍入后的时差让按时间抽帧跳到下一帧。
+pub(crate) fn exact_clip(short: &Overview, long: &Overview, offset: f32, seconds: f32) -> Option<crate::model::Part> {
+    let first = short.frames.first()?;
+    let last = short.frames.last()?;
+    let span = (last.0 + last.1.unwrap_or_else(|| last.0 - short.frames[short.frames.len().saturating_sub(2)].0) - first.0) as f32 / 1e6;
+    if short.frames.len() < 4 || span < seconds - 0.25 { return None; }
+    let mut distinct = short.frames.iter().map(|f| f.2).take(64).collect::<Vec<_>>();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() < 4 { return None; }
+    let target = first.0 + (offset * 1e6).round() as i64;
+    let nearby = long.frames.partition_point(|f| f.0 < target - 80_000);
+    for (start, candidate) in long.frames.iter().enumerate().skip(nearby).take_while(|(_, f)| f.0 <= target + 80_000) {
+        if candidate.2 != first.2 { continue; }
+        let Some(window) = long.frames.get(start..start + short.frames.len()) else { continue };
+        if !short.frames.iter().zip(window).all(|(a, b)| {
+            (a.0 - first.0).abs_diff(b.0 - candidate.0) <= 2_000 && a.2 == b.2
+        }) {
+            continue;
+        }
+        let end = start * FRAME_BYTES + short.pixels.len();
+        if long.pixels.get(start * FRAME_BYTES..end) == Some(short.pixels.as_slice()) {
+            return Some(crate::model::Part {
+                from: first.0 as f32 / 1e6,
+                at: candidate.0 as f32 / 1e6,
+                seconds: span.min(seconds),
+            });
+        }
+    }
+    None
 }
 
 /// 从已定位的片段中扣掉明显不同的帧。按时间戳对齐，给声音定位及重编码保留少量误差。
@@ -662,6 +709,22 @@ pub fn preview(path: &str, media: &Media, at: f64, edge: u32, ctl: &Control) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_clip_uses_frame_times_near_the_audio_offset() {
+        let overview = |first: u32, n: u32| Overview {
+            pixels: (first..first + n).flat_map(|v| std::iter::repeat_n(v as u8, FRAME_BYTES)).collect(),
+            frames: (0..n).map(|i| (i64::from(i) * 200_000, Some(200_000), i + first)).collect(),
+        };
+        let a = overview(10, 80);
+        let b = overview(0, 200);
+        let hit = exact_clip(&a, &b, 2.016, 16.0).unwrap();
+        assert_eq!((hit.from, hit.at, hit.seconds), (0.0, 2.0, 16.0));
+        assert!(exact_clip(&a, &b, 3.0, 16.0).is_none());
+        let mut altered = overview(10, 80);
+        altered.pixels[100] ^= 1;
+        assert!(exact_clip(&altered, &b, 2.016, 16.0).is_none());
+    }
 
     #[test]
     fn verify_stereo_layout_eye_order_and_recording_notes() {

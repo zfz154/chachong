@@ -369,12 +369,13 @@ type Note = { text: string; lost: boolean };
 
 /** 一首歌和留下的那份有什么不同；`lost` 是删了可惜的 */
 export function songNotes(song: NonNullable<Item["song"]>): Note[] {
+  const length = (seconds: number) => seconds < 3 && !Number.isInteger(seconds) ? (Math.round(seconds * 100) / 100) + " 秒" : duration(seconds);
   const notes: Note[] = [];
   if (song.track_warning) notes.push({ text: song.track_warning, lost: true });
   if (song.other) notes.push({ text: "录音不同，可能是伴奏、现场或翻唱", lost: true });
-  if (song.only > 0) notes.push({ text: `保留文件缺少约 ${duration(song.only)} 的录音`, lost: true });
+  if (song.only > 0) notes.push({ text: `保留文件缺少约 ${length(song.only)} 的录音`, lost: true });
   if (song.better) notes.push({ text: "音质比保留的好", lost: true });
-  if (song.lacks > 0) notes.push({ text: `比保留的少约 ${duration(song.lacks)}`, lost: false });
+  if (song.lacks > 0) notes.push({ text: `比保留的少约 ${length(song.lacks)}`, lost: false });
   return notes.length > 0 ? notes : [{ text: "整首都在保留的那份里", lost: false }];
 }
 

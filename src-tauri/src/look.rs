@@ -301,7 +301,20 @@ fn resized_image_change(paths: [&str; 2], a: &Media, b: &Media) -> Option<bool> 
         Some(planes)
     };
     let (left, right) = (read(paths[0])?, read(paths[1])?);
-    Some((0..3).any(|i| similar::resized_change(&left[i], &right[i], w as usize, h as usize, 8, i != 0)))
+    // 单个显著孤点也可能是图纸上的标记。两边都用对方邻域排除缩放产生的边缘位移。
+    let isolated = (2..(h as usize).saturating_sub(2)).any(|y| (2..(w as usize).saturating_sub(2)).any(|x| {
+        let stride = w as usize;
+        let i = y * stride + x;
+        left[0][i].abs_diff(right[0][i]) >= 48
+            && [(&left[0], &right[0]), (&right[0], &left[0])].into_iter().any(|(a, b)| {
+                (-2..=2).all(|dy| (-2..=2).all(|dx| {
+                    let j = (i as isize + dy * stride as isize + dx) as usize;
+                    b[i].abs_diff(b[j]) <= 20 && a[i].abs_diff(b[j]) >= 48
+                        && (j == i || a[j].abs_diff(b[j]) <= 16)
+                }))
+            })
+    }));
+    Some(isolated || (0..3).any(|i| similar::resized_change(&left[i], &right[i], w as usize, h as usize, 8, i != 0)))
 }
 
 pub(crate) fn look(kind: Kind, list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &Control, prog: &Progress) -> Result<Found, Cancelled> {

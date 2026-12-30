@@ -598,6 +598,10 @@ pub(crate) fn media_warning(current: &Media, kept: &Media, different: u8, same_p
         warnings.push("字幕内容、编码或时间不同");
     }
     let mut notes: Vec<_> = warnings.into_iter().map(String::from).collect();
+    if current.width > kept.width || current.height > kept.height {
+        notes.push(format!("保留视频分辨率较低（{}×{} → {}×{}），可能丢失画面细节",
+            current.width, current.height, kept.width, kept.height));
+    }
     let gap = (current.seconds - kept.seconds).abs();
     let shorter = current.seconds.min(kept.seconds);
     if gap > 0.001 {

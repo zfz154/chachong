@@ -45,6 +45,9 @@ pub struct Note {
     pub links: u32,
     pub identity: Option<(u64, u128)>,
     pub song: Song,
+    /// 同起点的无损版本用每八分之一秒的解码块复核局部改动。
+    #[serde(default)]
+    pub(crate) pcm: Vec<(u64, u16, bool)>,
     #[serde(skip)]
     pub marks: Vec<Mark>,
     #[serde(skip)]
@@ -88,12 +91,28 @@ fn listen(c: &Candidate, ctl: &Control) -> Result<(Note, HandleInfo), Fail> {
     let mut song = video::probe_song(&c.path, c.size, ctl)?;
     let mut marks;
     let mut waves;
+    let mut pcm;
+    const BLOCK: usize = RATE as usize / 4;
     loop {
+        pcm = Vec::new();
+        let mut pending = Vec::with_capacity(BLOCK);
+        let record = |list: &mut Vec<_>, block: &[u8]| {
+            if block.is_empty() { return; }
+            let hash = blake3::hash(block);
+            list.push((u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()),
+                (block.len() / 2) as u16, block.iter().any(|&x| x != 0)));
+        };
         let (mut listener, mut bytes) = (Listener::default(), 0u64);
         song.side_signal = video::sound(&c.path, song.track, ctl, &mut |some| {
             bytes += some.len() as u64;
             listener.feed(some);
+            if !song.lossless || pcm.len() >= (ALBUM * 8.0) as usize { return; }
+            pending.extend_from_slice(some);
+            let complete = pending.len() / BLOCK * BLOCK;
+            for block in pending[..complete].chunks_exact(BLOCK) { record(&mut pcm, block); }
+            pending.drain(..complete);
         })?;
+        record(&mut pcm, &pending);
         // 文件里写的时长常常不准，以真正放出来的为准。
         song.seconds = bytes as f32 / 2.0 / RATE as f32;
         (marks, waves) = if song.seconds >= SHORTEST { listener.finish_both() } else { Default::default() };
@@ -114,7 +133,7 @@ fn listen(c: &Candidate, ctl: &Control) -> Result<(Note, HandleInfo), Fail> {
     if after.size != info.size || after.mtime != info.mtime {
         return Err(Fail::Reason(Reason::Changed));
     }
-    Ok((Note { hash, sampled, links: info.links, identity: info.identity.map(|i| (i.volume, i.id)), song, marks, waves }, info))
+    Ok((Note { hash, sampled, links: info.links, identity: info.identity.map(|i| (i.volume, i.id)), song, pcm, marks, waves }, info))
 }
 
 /// 错的不到这么多，就算这一小段声音一样。毫不相干的错一半左右
@@ -223,9 +242,23 @@ fn compare(short: &Note, long: &Note, mut hits: Vec<(u32, i32)>) -> Option<Twin>
     if covered(&parts) * 100.0 < short.song.seconds * LEAST {
         return None;
     }
-    let score = likeness(&short.waves, &long.waves, &parts);
+    let mut score = likeness(&short.waves, &long.waves, &parts);
     let (in_short, in_long) = shared(&short.waves, &long.waves, &parts);
-    let gone = (left_over(&short.waves, &in_short), left_over(&long.waves, &in_long));
+    let mut gone = (left_over(&short.waves, &in_short), left_over(&long.waves, &in_long));
+    let (a, b) = (&short.pcm, &long.pcm);
+    if !a.is_empty() && !b.is_empty() && short.song.seconds <= ALBUM && long.song.seconds <= ALBUM {
+        let same = a.iter().zip(b).filter(|(x,y)| x == y && x.2).count();
+        let signal = |blocks: &[(u64, u16, bool)]| blocks.iter().filter(|b| b.2).count();
+        if same >= 8 && same * 5 >= signal(a).min(signal(b)) * 4 {
+            let unmatched = |this: &[(u64, u16, bool)], other: &[(u64, u16, bool)]| {
+                this.iter().enumerate().filter(|(i, x)| x.2 && Some(*x) != other.get(*i))
+                    .map(|(_, x)| u32::from(x.1)).sum::<u32>() as f32 / RATE as f32
+            };
+            let (extra_a, extra_b) = (unmatched(a, b), unmatched(b, a));
+            gone = (gone.0.max(extra_a), gone.1.max(extra_b));
+            score = score.min(100.0 * (1.0 - (extra_a / short.song.seconds).max(extra_b / long.song.seconds)));
+        }
+    }
     // 文件短的不一定声音少：有的后面是一大段静音。所以两边都算，取高的
     let share = 100.0 * found(&short.waves, &in_short).max(found(&long.waves, &in_long));
     (score >= LOWEST).then_some(Twin { a: 0, b: 0, score, share, gone, speed_adjusted: false })
@@ -414,6 +447,7 @@ mod tests {
     #[test]
     fn speed_correction_needs_aligned_marks_and_matching_waves() {
         let note = |seconds: f32, waves, marks| Note {
+            pcm: Vec::new(),
             song: Song { seconds, ..Default::default() }, hash: [0; 32], sampled: false, links: 1, identity: None, waves, marks,
         };
         let waves = dice(11, 630);

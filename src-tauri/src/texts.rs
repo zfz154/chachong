@@ -46,6 +46,9 @@ pub struct Gist {
     /// 同长文本的分段采样，只负责补充候选，不用于计算差异或分数。
     #[serde(default)]
     aligned: Vec<u16>,
+    /// 短行补查用的两端指纹，独立于正文候选门槛。
+    #[serde(default)]
+    short_rows: Vec<u64>,
     /// 记号另外存，不放进这段文字里
     #[serde(skip)]
     pub marks: Vec<u64>,
@@ -66,7 +69,7 @@ fn normalized(tokens: &[Token]) -> Hash {
     let mut h = blake3::Hasher::new();
     // 同一摘要共用一份候选和细比结果，所以凡是影响分行的边界都要一致。
     // 纯文字的折行不参与，两句之间有无换行也不影响分行。
-    let rows = has_rows(tokens);
+    let rows = has_rows(tokens) || !short_row_marks(tokens).is_empty();
     let mut buffer = [0u8; 11 * 1024];
     for block in tokens.chunks(1024) {
         for (t, dst) in block.iter().zip(buffer.chunks_exact_mut(11)) {
@@ -124,7 +127,7 @@ fn numbered_row(row: &[Token]) -> Option<u64> {
 /// 每次遮住一个词。若序号、单价、总价同时存在，再用各数值分别充当行标识。
 /// 用可抵消的逐项散列，避免每换一列就重读整行。
 fn row_keys(row: &[Token]) -> Vec<u64> {
-    if row.len() < 3 || !has_rows(row) {
+    if row.len() < 3 || !has_rows(row) && !short_row(row) {
         return vec![];
     }
     let part = |i: usize, t: &Token| mix(t.hash ^ mix(i as u64));
@@ -133,7 +136,7 @@ fn row_keys(row: &[Token]) -> Vec<u64> {
     let mut template = full;
     let mut count = 0;
     for (i, t) in row.iter().enumerate() {
-        if t.numeric || row.len() <= SPAN {
+        if t.numeric || row.len() <= SPAN || short_row(row) {
             keys.push(mix(full ^ part(i, t) ^ i as u64));
         }
         if t.numeric {
@@ -151,6 +154,30 @@ fn row_keys(row: &[Token]) -> Vec<u64> {
     keys
 }
 
+fn short_row(row: &[Token]) -> bool {
+    (7..=16).contains(&row.len())
+}
+
+fn short_row_marks(tokens: &[Token]) -> Vec<u64> {
+    let rows: Vec<_> = tokens.split_inclusive(row_end).filter(|r| short_row(r)).collect();
+    // 清单或密集短句才开补查，避免正文中几个常用短语送入全文细比。
+    if rows.len() < 6 || rows.iter().map(|r| r.len()).sum::<usize>() * 2 < tokens.len() {
+        return Vec::new();
+    }
+    let mut marks = Vec::with_capacity(rows.len() * 2);
+    for row in rows {
+        let mid = row.len() / 2;
+        for (side, part) in [&row[..mid], &row[mid..]].into_iter().enumerate() {
+            let seed = mix((2 * row.len() + side) as u64);
+            marks.push(part.iter().fold(seed, |h, t| mix(h.rotate_left(7) ^ t.hash)));
+        }
+    }
+    marks.sort_unstable();
+    marks.dedup();
+    marks.truncate(MARKS);
+    marks
+}
+
 /// 正文沿用细比的八词窗口，避免长文仅凭大量常用四字短语进入全文核验。
 /// 报价、条款中的密集修改另用下方的分行、编号和数值模板定位。
 /// 长文另取每个最短可查区间中的最小记号。这样即使全局抽样没有抽到短条款，
@@ -163,7 +190,7 @@ fn candidate_marks(tokens: &[Token]) -> (u32, Vec<u64>) {
     // 同一行出现一百次的两份报价仍会有一百个共同记号。
     let mut rows = Vec::new();
     for row in tokens.split_inclusive(row_end) {
-        if row.len() < 3 || !has_rows(row) { continue; }
+        if row.len() < 3 || !has_rows(row) && !short_row(row) { continue; }
         if let Some(id) = numbered_row(row) {
             // 相别、材料列与金额一起变化时，仍可按编号和两端定位。
             rows.push(id);
@@ -278,6 +305,30 @@ fn candidates(gists: &[&Gist], ctl: &Control) -> Result<(Vec<(u32, u32)>, bool),
         }
         bucket.push(i);
     }
+    // 短行补查先按两个有重合的半行建立候选，再要求有足够比例的共同半行。
+    // 只对相近长度的清单展开，正文内嵌条款仍交给原有的局部最小值索引。
+    let mut row_index = HashMap::<u64, Vec<usize>>::new();
+    for (i, g) in gists.iter().enumerate() {
+        if g.short_rows.len() < 4 { continue; }
+        ctl.checkpoint()?;
+        let mut counts = HashMap::<usize, usize>::new();
+        for &key in &g.short_rows {
+            let previous = row_index.entry(key).or_default();
+            for &j in previous.iter() {
+                let other = gists[j];
+                if g.chars.max(other.chars) - g.chars.min(other.chars) <= (g.chars.min(other.chars) / 4).max(16) {
+                    *counts.entry(j).or_default() += 1;
+                }
+            }
+            previous.push(i);
+        }
+        for (j, count) in counts {
+            if count >= 4 && count * 3 >= g.short_rows.len().min(gists[j].short_rows.len()) {
+                if near.len() >= budget { limited = true; break; }
+                near.push((j as u32, i as u32));
+            }
+        }
+    }
     near.sort_unstable();
     near.dedup();
     Ok((near, limited))
@@ -298,7 +349,7 @@ impl Sheet {
         spans.sort_unstable();
         let mut rows = Vec::new();
         let mut first = 0;
-        if has_rows(tokens) {
+        if has_rows(tokens) || !short_row_marks(tokens).is_empty() {
             for row in tokens.split_inclusive(row_end) {
                 rows.push((first..first + row.len(), row_keys(row)));
                 first += row.len();
@@ -521,6 +572,7 @@ pub(crate) fn look(list: &[Candidate], volumes: &[Volume], cache: &Cache, ctl: &
                     hash,
                     aligned: if long { aligned_sample(&tokens) } else { Vec::new() },
                     normalized: normalized(&tokens),
+                    short_rows: if long { short_row_marks(&tokens) } else { Vec::new() },
                     links: info.links,
                     identity: info.identity.map(|i| (i.volume, i.id)),
                     chars: if long { tokens.len() as u32 } else { 0 },
@@ -692,7 +744,7 @@ mod tests {
             let gist = |text: &str| {
                 let tokens = words::tokens(text);
                 let (level, marks) = candidate_marks(&tokens);
-                Gist { hash: [0; 32], normalized: normalized(&tokens), aligned: vec![], links: 1, identity: None, chars: tokens.len() as u32, level, marks }
+                Gist { hash: [0; 32], short_rows: vec![], normalized: normalized(&tokens), aligned: vec![], links: 1, identity: None, chars: tokens.len() as u32, level, marks }
             };
             assert_eq!(candidates(&[&gist(a), &gist(b)], &Control::default()).unwrap(), (vec![(0, 1)], false));
             assert_eq!(gone(a, b), expected);
@@ -752,7 +804,7 @@ mod tests {
         assert_eq!(candidate_marks(&a), candidate_marks(&b));
         let gist = |tokens: &[Token]| {
             let (level, marks) = candidate_marks(tokens);
-            Gist { hash: [0; 32], normalized: normalized(tokens), aligned: vec![], links: 1, identity: None, chars: tokens.len() as u32, level, marks }
+            Gist { hash: [0; 32], short_rows: vec![], normalized: normalized(tokens), aligned: vec![], links: 1, identity: None, chars: tokens.len() as u32, level, marks }
         };
         let c = words::tokens(&contract(4000, "\n"));
         assert_eq!(candidates(&[&gist(&a), &gist(&c)], &Control::default()).unwrap(), (vec![(0, 1)], false));
@@ -764,7 +816,7 @@ mod tests {
         let gist = |text: &str| {
             let tokens = words::tokens(text);
             let (level, marks) = candidate_marks(&tokens);
-            Gist { hash: [0; 32], normalized: normalized(&tokens), aligned: aligned_sample(&tokens),
+            Gist { hash: [0; 32], short_rows: vec![], normalized: normalized(&tokens), aligned: aligned_sample(&tokens),
                 links: 1, identity: None, chars: tokens.len() as u32, level, marks }
         };
         let a = line(0, 12000);
@@ -787,11 +839,29 @@ mod tests {
     }
 
     #[test]
+    fn dense_short_rows_with_an_added_line_are_found() {
+        for length in [6, 7, 8] {
+            let doc = |phase| (0..30).map(|i| format!("{}{phase}。", line(i * length, length))).collect::<String>();
+            let a = doc('甲');
+            let b = doc('乙') + "补充说明。";
+            let gist = |text: &str| {
+                let tokens = words::tokens(text);
+                let (level, marks) = candidate_marks(&tokens);
+                Gist { hash: [0; 32], short_rows: short_row_marks(&tokens), normalized: normalized(&tokens),
+                    aligned: aligned_sample(&tokens), links: 1, identity: None, chars: tokens.len() as u32, level, marks }
+            };
+            assert_eq!(candidates(&[&gist(&a), &gist(&b)], &Control::default()).unwrap().0, [(0, 1)]);
+            assert_eq!(gone(&a, &b), (30, 34));
+            assert_eq!(gone(&b, &a), (34, 30));
+        }
+    }
+
+    #[test]
     fn short_piece_inside_a_long_text_is_a_candidate() {
         let gist = |text: &str| {
             let tokens = words::tokens(text);
             let (level, marks) = sketch(&spans(&tokens));
-            Gist { hash: [0; 32], normalized: normalized(&tokens), aligned: vec![], links: 1, identity: None, chars: tokens.len() as u32, level, marks }
+            Gist { hash: [0; 32], short_rows: vec![], normalized: normalized(&tokens), aligned: vec![], links: 1, identity: None, chars: tokens.len() as u32, level, marks }
         };
         // 二十万字里的三千字
         let numbers = |from: u32, to: u32| (from..to).map(|i| format!("w{i} ")).collect::<String>();

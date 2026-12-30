@@ -19,7 +19,7 @@ use crate::winfs::Identity;
 /// 半年没用到的记录会清掉
 const KEEP_SECONDS: i64 = 180 * 24 * 3600;
 /// 比较画面或文字的算法改了就加一，旧的记录全部作废
-const LOOK_VERSION: i64 = 9;
+const LOOK_VERSION: i64 = 10;
 
 #[derive(Clone, Debug, Default)]
 pub struct Known {

@@ -23,7 +23,43 @@ const FARTHEST: u32 = 48;
 /// 每这么多个记号只留一个。留哪些由记号本身决定，所以两段相同的声音留的也一样
 const SPARSE: u32 = 5;
 /// 记号的取值范围：两个音高各 8 位，间隔 5 位
-pub const KINDS: usize = 1 << 21;
+const SPECTRAL_KINDS: usize = 1 << 21;
+const PCM_KINDS: usize = 1 << 16;
+pub const KINDS: usize = SPECTRAL_KINDS + PCM_KINDS;
+
+/// 从解码后的声音补取与解码分块、FFT 起点无关的短窗口记号。
+/// 只用于找视频片段的位置，最后仍核对画面。
+#[derive(Default)]
+pub(crate) struct PcmMarks {
+    window: [u16; 32],
+    hash: u64,
+    samples: u64,
+    marks: Vec<Mark>,
+}
+
+impl PcmMarks {
+    pub fn feed(&mut self, pcm: &[u8]) {
+        const BASE: u64 = 0x9E37_79B9_7F4A_7C15;
+        for pair in pcm.chunks_exact(2) {
+            let sample = u16::from_le_bytes([pair[0], pair[1]]);
+            let position = (self.samples % self.window.len() as u64) as usize;
+            self.hash = self.hash.wrapping_mul(BASE).wrapping_add(u64::from(sample))
+                .wrapping_sub(u64::from(self.window[position]).wrapping_mul(BASE.wrapping_pow(32)));
+            self.window[position] = sample;
+            self.samples += 1;
+            if self.samples < 32 || sample == 0 { continue; }
+            let hash = crate::words::mix(self.hash);
+            if hash & 1023 == 0 {
+                self.marks.push(Mark {
+                    kind: (SPECTRAL_KINDS + ((hash >> 10) as usize & (PCM_KINDS - 1))) as u32,
+                    at: ((self.samples - 32 + HOP as u64 / 2) / HOP as u64) as u32,
+                });
+            }
+        }
+    }
+
+    pub fn finish(self) -> Vec<Mark> { self.marks }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mark {

@@ -138,30 +138,29 @@ fn moments(parts: &[Part]) -> Vec<(usize, f32, f32)> {
     out
 }
 
-fn listen(path: &str, multiple: bool, ctl: &Control) -> Result<Vec<Mark>, VideoFail> {
-    let track = |n| {
+fn listen(path: &str, tracks: usize, ctl: &Control) -> Result<Vec<Mark>, VideoFail> {
+    let mut marks = Vec::new();
+    let mut readable = tracks == 0;
+    for n in 0..tracks {
         let mut listener = Listener::default();
-        video::sound(path, n, ctl, &mut |bytes| listener.feed(bytes))?;
-        Ok::<_, VideoFail>(listener.finish())
-    };
-    let first = track(0);
-    if !multiple || first == Err(VideoFail::Cancelled) { return first; }
-    let default = match video::probe_song(path, 0, ctl) {
-        Ok(song) => song.default_track,
-        Err(VideoFail::Cancelled) => return Err(VideoFail::Cancelled),
-        Err(_) => return first,
-    };
-    let Some(n) = default.filter(|&n| n != 0) else { return first };
-    match track(n) {
-        Ok(mut marks) => {
-            marks.extend(first.unwrap_or_default());
-            marks.sort_unstable_by_key(|m| (m.at, m.kind));
-            marks.dedup();
-            Ok(marks)
+        let mut pcm = crate::sound::PcmMarks::default();
+        match video::sound(path, n as u32, ctl, &mut |bytes| {
+            listener.feed(bytes);
+            pcm.feed(bytes);
+        }) {
+            Ok(_) => {
+                readable = true;
+                marks.extend(listener.finish());
+                marks.extend(pcm.finish());
+            }
+            Err(VideoFail::Cancelled) => return Err(VideoFail::Cancelled),
+            Err(_) => {}
         }
-        Err(VideoFail::Cancelled) => Err(VideoFail::Cancelled),
-        Err(_) => first,
     }
+    if !readable { return Err(VideoFail::Unreadable); }
+    marks.sort_unstable_by_key(|m| (m.at, m.kind));
+    marks.dedup();
+    Ok(marks)
 }
 
 /// 一处原片只能对应一次，并且两边都要有实际可用的画面。
@@ -191,10 +190,29 @@ fn settle(short: &Heard, long: &str, seconds: f32, mut hits: Vec<(u32, i32)>, la
     // 看过的时刻不用再看：换位置时，没问题的那几截还是原来的
     let mut known: HashMap<(i32, i32), (f32, bool)> = HashMap::new();
     let place = |x: f32, y: f32| ((x * 100.0) as i32, (y * 100.0) as i32);
+    let mut overviews = None;
+    let mut read_overviews = false;
     for _ in 0..TRIES {
         let mut parts = within(ranges(short.marks, &mut hits.clone(), short.seconds), seconds);
         if covered(&parts) * 100.0 < short.seconds * LEAST {
             break;
+        }
+        if seconds <= 60.0 {
+            if !read_overviews {
+                read_overviews = true;
+                match video::overview(short.path, ctl).and_then(|a| video::overview(long, ctl).map(|b| (a, b))) {
+                    Ok(pair) => overviews = Some(pair),
+                    Err(VideoFail::Cancelled) => return Err(Cancelled),
+                    Err(_) => {} // 长帧序列或读不到完整画面时仍可抽样提示。
+                }
+            }
+            if let Some((short_frames, long_frames)) = &overviews {
+                for p in &parts {
+                    if let Some(exact) = video::exact_clip(short_frames, long_frames, p.at - p.from, short.seconds) {
+                        return Ok(Some(Checked { score: 100.0, parts: vec![exact] }));
+                    }
+                }
+            }
         }
         let list = moments(&parts);
         let fresh: Vec<(f32, f32)> = list.iter().map(|m| (m.1, m.2)).filter(|m| !known.contains_key(&place(m.0, m.1))).collect();
@@ -221,14 +239,9 @@ fn settle(short: &Heard, long: &str, seconds: f32, mut hits: Vec<(u32, i32)>, la
         if wrong.is_empty() {
             let all = scores(None);
             let score = if all.len() < 3 { 0.0 } else { similar::most(all).unwrap_or(0.0) };
-            if score >= similar::LOWEST && seconds <= 60.0 {
-                let checked = video::overview(short.path, ctl).and_then(|a| {
-                    video::overview(long, ctl).map(|b| video::clip_frames(&a, &b, &parts))
-                });
-                match checked {
-                    Ok(verified) => parts = verified,
-                    Err(VideoFail::Cancelled) => return Err(Cancelled),
-                    Err(_) => {} // 超过 1800 帧或无法补验，仍按抽样结果提示核对。
+            if score >= similar::LOWEST {
+                if let Some((short, long)) = &overviews {
+                    parts = video::clip_frames(short, long, &parts);
                 }
                 if covered(&parts) * 100.0 < short.seconds * LEAST { break; }
             }
@@ -349,8 +362,8 @@ pub(crate) fn find(
     run_tasks((0..targets.len()).collect(), &targets, volumes, VIDEO_THREADS, ctl, &|t| {
         let c = &targets[t];
         prog.set_current(&c.path);
-        let multiple = media(ids[todo[t]]).is_some_and(|m| m.audio.len() > 1);
-        match listen(&c.path, multiple, ctl) {
+        let tracks = media(ids[todo[t]]).map_or(0, |m| m.audio.len());
+        match listen(&c.path, tracks, ctl) {
             Ok(marks) => {
                 cache.save_sound(&c.path, c.size, c.cache_stamp, &marks);
                 lock(&fresh).push((todo[t], marks));

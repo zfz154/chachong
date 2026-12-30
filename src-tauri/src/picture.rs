@@ -251,11 +251,15 @@ fn png_info(mut rest: &[u8], info: &mut ContainerInfo) {
                 managed |= matches!(&rest[4..8], b"iCCP" | b"sRGB");
             }
             b"pHYs" | b"oFFs" if len == 9 => { placement.update(&rest[4..len + 8]); }
-            b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" | b"tIME" => {
+            b"tEXt" | b"iTXt" | b"zTXt" | b"eXIf" | b"tIME" | b"bKGD" | b"tRNS" | b"sBIT" | b"sCAL" => {
                 annotation.update(&rest[..len + 8]);
                 if &rest[4..8] == b"eXIf" { info.turn = exif_turn(data); }
             }
-            b"IEND" => break,
+            b"IEND" => {
+                let tail = &rest[len + 12..];
+                if tail.iter().any(|&b| b != 0) { annotation.update(b"PNG tail").update(tail); }
+                break;
+            }
             _ => {}
         }
         rest = &rest[len + 12..];
@@ -286,6 +290,7 @@ fn jpeg_info(bytes: &[u8], result: &mut ScanImage) {
                 let scan = &rest[len+1..];
                 if let Some(end) = scan.windows(2).position(|w| w == b"\xff\xd9") {
                     let tail = &scan[end+2..];
+                    if tail.iter().any(|&b| b != 0) { annotation.update(b"JPEG tail").update(tail); }
                     result.motion |= tail.windows(16).any(|w| w == b"MotionPhoto_Data")
                         || tail.windows(12).any(|w| &w[4..8] == b"ftyp" && u32::from_be_bytes(w[..4].try_into().unwrap()) >= 12);
                 }
@@ -347,7 +352,7 @@ fn tiff_info<'a>(bytes: &'a [u8], info: &mut ContainerInfo) -> Option<u16> {
         }
         let target = match tag {
             // 标题、说明、设备、软件、作者、XMP、版权、IPTC、Photoshop、Windows 的标题和批注。
-            269..=272 | 285 | 305 | 306 | 315 | 700 | 33432 | 33723 | 34377 | 40091..=40095 => &mut notes,
+            269..=272 | 285 | 305 | 306 | 315 | 316 | 700 | 42016..=42037 | 33432 | 33723 | 34377 | 40091..=40095 => &mut notes,
             282 | 283 | 296 => &mut density,
             339 if kind == 3 => {
                 info.floating |= value(entry).is_none_or(|v| v.chunks_exact(2).any(|s| word(s) == 3));

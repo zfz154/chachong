@@ -583,13 +583,13 @@ pub fn tokens(text: &str) -> Vec<Token> {
         let next_number = || text[end as usize..].chars().next().is_some_and(char::is_numeric);
         let after_number = open && text[..at].chars().next_back().is_some_and(char::is_numeric);
         // 比较符、选框、算式运算符具有独立语义，即使后面接的是变量或负号。
-        let symbol = "☑☒☐□■✓✔✅✗✘○●◯◉◎🔘√×÷℃℉°′″≦≧≈≡≮≯∶→←↔⇒⇐⇔∧∨∈∉⎓~·⋅".contains(c)
+        let symbol = "☑☒☐□■✓✔✅✗✘○●◯◉◎🔘◆◇◈◊☀☁☂☃★☆√×÷℃℉°′″≦≧≈≡≮≯∶→←↔⇒⇐⇔∧∨∈∉⎓~·⋅".contains(c)
             || brackets.next_if_eq(&at).is_some()
             || "/*^".contains(c) && text[..at].trim_end_matches(horizontal).ends_with(|n: char| n.is_alphanumeric() || ")]）］".contains(n))
                 && text[end as usize..].trim_start_matches(horizontal).starts_with(|n: char| n.is_alphanumeric() || "+-−±(（[［√".contains(n))
             || matches!(c, '_' | '^') && text[end as usize..].starts_with('(')
             || "%‰‱".contains(c) && text[..at].trim_end_matches(horizontal).ends_with(|v| "零〇一二三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟".contains(v))
-            || matches!(c, '\u{e000}'..='\u{f8ff}');
+            || matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{1f300}'..='\u{1faff}');
         let sign = "+-±≤≥≠<>=¥$€£∠(".contains(c) && {
             let rest = &text[end as usize..];
             let value = if matches!(c, '<' | '>') { rest.strip_prefix(['=', '＝']).unwrap_or(rest) } else { rest };
@@ -667,6 +667,13 @@ mod tests {
             assert_eq!((d.a.only, d.b.only, d.places.len()), (1, 1, 1), "{a} {b}");
         }
         assert_eq!(words("-.5V + .5％ （3500）元"), ["-.5V", "+ .5％", "（3500）", "元"]);
+    }
+
+    #[test]
+    fn visual_choice_symbols_are_preserved() {
+        let d = crate::difference::compare("选项◆合格◇不合格，启用🟢禁用🔴".into(),
+            "选项◇合格◆不合格，启用🔴禁用🟢".into());
+        assert_eq!((d.a.only, d.b.only), (4, 4));
     }
 
     #[test]
